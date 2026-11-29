@@ -69,6 +69,12 @@ fn append_log(path: &std::path::Path, msg: &str) {
 }
 
 fn main() {
+    // Обязательно: пересборка при смене режима манифеста. Без этого тестовый
+    // прогон с SENTOR_NO_ADMIN_MANIFEST=1 записывал asInvoker, а следующая
+    // обычная cargo build НЕ перезапускала build.rs — в exe оставался
+    // asInvoker, приложение работало БЕЗ прав админа (NRPT/маршруты падали).
+    println!("cargo:rerun-if-env-changed=SENTOR_NO_ADMIN_MANIFEST");
+    println!("cargo:rerun-if-changed=build.rs");
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let log_path = std::path::Path::new(&manifest_dir).join("build-script.log");
     let hook_path = log_path.clone();

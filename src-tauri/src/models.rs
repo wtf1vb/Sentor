@@ -221,8 +221,11 @@ impl VpnSettings {
         if self.test_threads <= 0 || self.test_threads > 200 {
             self.test_threads = 8;
         }
+        // 15 с: xhttp — самый «тяжёлый» транспорт на старте (Reality + установка
+        // packet-up-сессии), 5 с не хватало на холодный проход — рабочий ключ
+        // показывал ✗, хотя подключение работало
         if self.test_timeout <= 0 || self.test_timeout > 30 {
-            self.test_timeout = 5;
+            self.test_timeout = 15;
         }
         match self.ping_method.as_str() {
             "http" | "tcp" | "icmp" => {}

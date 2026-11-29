@@ -29,3 +29,6 @@ Sentor_prev.exe
 src-tauri/assets/happcrypt/*.json
 src-tauri/assets/happcrypt/*.b64
 warp-helper/test_*.conf
+
+# ===== локальные резервные копии (машино-специфичные) =====
+backups/

@@ -1077,17 +1077,15 @@ pub fn vpn_remove_subscription(state: tauri::State<'_, std::sync::Arc<AppState>>
         if let Err(e) = store::save_vpn_subs(&tools, &out) {
             return format!("❌ Подписка не удалена (не сохранилось на диск): {}", e);
         }
-        // Серверы из подписки удаляем, но добавленные вручную ключи оставляем:
-        // отцепляем их от подписки (SubID=""), сами не удаляем.
+        // Ключи, вставленные в подписку (в том числе вручную через фильтр), —
+        // её собственность: удаляем ВМЕСТЕ с подпиской. Глобальные ручные
+        // ключи (без подписки) не трогаем — они живут в «Все сервера».
         let proxies = store::load_vpn_proxies(&tools);
         let mut kept = Vec::new();
-        for mut p in proxies {
+        let mut removed_keys = 0i32;
+        for p in proxies {
             if p.sub_id.as_deref() == Some(id.as_str()) {
-                if p.manual.unwrap_or(false) {
-                    p.sub_id = Some(String::new());
-                    p.manual = Some(false);
-                    kept.push(p);
-                }
+                removed_keys += 1;
                 continue;
             }
             kept.push(p);
@@ -1100,9 +1098,9 @@ pub fn vpn_remove_subscription(state: tauri::State<'_, std::sync::Arc<AppState>>
         }
         let active = state.conn.active_id();
         if !active.is_empty() && !kept.iter().any(|p| p.id == active) {
-            (true, "🗑 Подписка удалена (вместе с её серверами)".to_string())
+            (true, format!("🗑 Подписка удалена вместе с её серверами (ключей: {})", removed_keys))
         } else {
-            (false, "🗑 Подписка удалена".to_string())
+            (false, format!("🗑 Подписка удалена (ключей удалено: {})", removed_keys))
         }
     };
     if need_stop {
@@ -1323,10 +1321,11 @@ fn refresh_subscription_impl(state: &AppState, id: &str) -> String {
     for mut p in proxies_from_body {
         let mut dup = false;
         for x in &kept {
-            // Дубли внутри одной подписки режем только при включённом запрете;
-            // совпадение с ручным ключом — всегда дубль; разные подписки — разные ключи.
+            // Границы подписки: дубли ищем только среди ГЛОБАЛЬНЫХ ручных ключей
+            // (без подписки — они «главнее» по решению пользователя) и среди
+            // ключей ЭТОЙ ЖЕ подписки. Ручные ключи других подписок — вне
+            // границ, у каждой подписки своё пространство
             let same_scope = x.sub_id.as_deref().map(|s| s.is_empty()).unwrap_or(true)
-                || x.manual.unwrap_or(false)
                 || (no_dupes && x.sub_id.as_deref() == Some(id));
             if !same_scope {
                 continue;
@@ -1740,8 +1739,8 @@ pub async fn vpn_import_warp_conf(state: tauri::State<'_, std::sync::Arc<AppStat
 }
 
 #[tauri::command]
-pub async fn vpn_generate_warp_conf(endpoint: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || crate::warp::generate_warp_conf(&endpoint))
+pub async fn vpn_generate_warp_conf(endpoint: String, ipv6: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::warp::generate_warp_conf(&endpoint, ipv6))
         .await
         .map_err(|e| format!("❌ {}", e))?
         .map_err(|e| format!("❌ {}", e))
@@ -1819,6 +1818,14 @@ pub async fn vpn_servers_geo(state: tauri::State<'_, std::sync::Arc<AppState>>) 
     Ok(tauri::async_runtime::spawn_blocking(move || crate::geo::servers_geo(&st))
         .await
         .map_err(|e| format!("❌ servers_geo: {}", e))?)
+}
+
+#[tauri::command]
+pub async fn vpn_servers_geo_for(state: tauri::State<'_, std::sync::Arc<AppState>>, ids: Vec<String>) -> Result<HashMap<String, ServerGeo>, String> {
+    let st = state.inner().clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || crate::geo::servers_geo_for(&st, &ids))
+        .await
+        .map_err(|e| format!("❌ servers_geo_for: {}", e))?)
 }
 
 #[tauri::command]

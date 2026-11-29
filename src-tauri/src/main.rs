@@ -136,7 +136,7 @@ fn main() {
             // APP_HANDLE.get() в log_add всегда None, и живой лог WARP в UI
             // не обновлялся никогда
             logging::set_app_handle(app.handle().clone());
-            // хвосты pwdtt-wg: битые адаптеры/маршруты прошлой сессии (фон, как в Go)
+            // хвосты sentor-wdtt: битые адаптеры/маршруты прошлой сессии (фон, как в Go)
             wdtt_session::set_app_handle(app.handle().clone());
             // CSQTT: хендл для событий + хвосты прошлой сессии (крах мог оставить
             // адаптер CSQTT/маршруты — cleanup чистит их; зависший csqtt-client добивается)
@@ -272,6 +272,7 @@ fn main() {
             commands::vpn_traffic,
             commands::vpn_geo,
             commands::vpn_servers_geo,
+            commands::vpn_servers_geo_for,
             commands::vpn_services,
             commands::vpn_flags,
             commands::vpn_start_service_checks,
@@ -294,7 +295,7 @@ fn graceful_exit(app: &tauri::AppHandle) {
     // VPN не должен переживать закрытие приложения: иначе после смерти ядра
     // весь трафик системы пойдёт в мёртвый локальный порт — «интернет отвалится»
     state.conn.stop(app);
-            // pwdttShutdown: гасим WDTT-ядро и снимаем pwdtt-wg интерфейс/маршруты —
+            // pwdttShutdown: гасим WDTT-ядро и снимаем sentor-wdtt интерфейс/маршруты —
             // раньше вызов терялся, и после выхода оставались TUN-адаптер и auto_route
             // «в никуда» (интернет отваливался до следующего запуска)
             wdtt_session::shutdown();

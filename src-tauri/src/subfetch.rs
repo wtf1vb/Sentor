@@ -64,7 +64,7 @@ fn client() -> &'static reqwest::blocking::Client {
     static CLI: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLI.get_or_init(|| {
         reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(35))
             // S1: авто-редиректы отключены — reqwest повторял запрос со ВСЕМИ
             // заголовками на кросс-хост 30x, и X-HWID/X-Device-Os утекали
             // стороннему домену. Редиректы следуем вручную (см. sub_fetch_get).
@@ -123,7 +123,7 @@ pub fn sub_fetch_get(
             .header("Accept-Encoding", "gzip");
         // остаток бюджета меньше дефолтного таймаута клиента — режем таймаут
         // запроса, чтобы один хоп не вылезал за бюджет
-        if rem < Duration::from_secs(30) {
+        if rem < Duration::from_secs(35) {
             req = req.timeout(rem);
         }
         let send_hwid = !hwid.is_empty()

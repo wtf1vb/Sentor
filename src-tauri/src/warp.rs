@@ -635,8 +635,13 @@ fn warp_force_endpoint(conf: &str, endpoint: &str) -> String {
 // генератора — отвечает программным клиентам без челленджа (проверено).
 const WARP_GEN_API: &str = "https://warp-ru.netlify.app/api/generate";
 
-pub fn generate_warp_conf(endpoint: &str) -> Result<String, String> {
+pub fn generate_warp_conf(endpoint: &str, ipv6: bool) -> Result<String, String> {
     let mut body = json!({ "format": "amneziawg", "host": "auto", "port": "auto" });
+    // IPv6 по желанию: без флага генератор warp-ru даёт v4-only (мёртвый v6-путь
+    // на сетях без v6 давал happy-eyeballs зависания), с флагом — Address v6 + ::/0
+    if ipv6 {
+        body["ipv6"] = json!(true);
+    }
     let manual = endpoint.trim().to_string();
     if !manual.is_empty() {
         if let Some((h, p)) = manual.rsplit_once(':') {

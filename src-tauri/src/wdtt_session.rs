@@ -39,7 +39,7 @@ use crate::models::{PwdttServer, PwdttStatusInfo};
 use crate::paths;
 use crate::store;
 
-pub const PWDTT_IFACE: &str = "pwdtt-wg";
+pub const PWDTT_IFACE: &str = "sentor-wdtt";
 const LOG_LINES_MAX: usize = 400;
 
 // ---------- ссылка на приложение ----------
@@ -1176,7 +1176,7 @@ pub fn shutdown() {
     }
 }
 
-// pwdttStartupCleanup — хвост прошлого падения: битый адаптер pwdtt-wg держит
+// pwdttStartupCleanup — хвост прошлого падения: битый адаптер sentor-wdtt держит
 // маршруты в никуда. Сносим ТОЛЬКО устройства в проблемном состоянии:
 // здоровый адаптер переиспользуется sing-box'ом, а снос здорового гонкой с
 // CreateTUN ронял весь процесс (нативный краш wintun.dll).
@@ -1192,13 +1192,13 @@ pub fn startup_cleanup() {
         }
         // Сначала получаем InstanceId битых устройств, потом удаляем каждый
         // отдельным pnputil с проверкой кода выхода.
+        let ps_cmd = format!(
+            "Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object {{ $_.FriendlyName -eq '{}' -and $_.Status -ne 'OK' }} | ForEach-Object {{ $_.InstanceId }}",
+            PWDTT_IFACE
+        );
         let out = match crate::tools::run_hidden(
             "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -eq 'pwdtt-wg' -and $_.Status -ne 'OK' } | ForEach-Object { $_.InstanceId }",
-            ],
+            &["-NoProfile", "-Command", ps_cmd.as_str()],
         ) {
             Ok(o) => o,
             Err(_) => return,
@@ -1216,7 +1216,7 @@ pub fn startup_cleanup() {
         if removed > 0 {
             log_add(
                 "pwdtt",
-                &format!("убрано битых адаптеров прошлой сессии (pwdtt-wg): {}", removed),
+                &format!("убрано битых адаптеров прошлой сессии ({}): {}", PWDTT_IFACE, removed),
             );
         }
         if failed > 0 {

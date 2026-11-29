@@ -38,10 +38,10 @@
     CqsttServers: [], CqsttStatus: [],
     VpnAddLink: ['link', 'subId'], VpnAddSubscription: ['name', 'link'], VpnAddWarpConfig: ['name', 'conf'],
     VpnCheckIp: [], VpnConnect: ['id', 'force'], VpnDisconnect: [], VpnExportWarpConf: ['id'],
-    VpnFlags: [], VpnGeo: [], VpnGenerateWarpConf: ['endpoint'], VpnGetSettings: [], VpnImportWarpConf: [],
+    VpnFlags: [], VpnGeo: [], VpnGenerateWarpConf: ['endpoint','ipv6'], VpnGetSettings: [], VpnImportWarpConf: [],
     VpnInstallCore: ['core'], VpnList: [], VpnListSubscriptions: [], VpnPing: ['id'], VpnPingThrough: ['id'],
     VpnRefreshAllSubscriptions: [], VpnRefreshSubscription: ['id'], VpnRemove: ['id'],
-    VpnRemoveSubscription: ['id'], VpnServersGeo: [], VpnServices: [], VpnSetSettings: ['s'],
+    VpnRemoveSubscription: ['id'], VpnServersGeo: [], VpnServersGeoFor: ['ids'], VpnServices: [], VpnSetSettings: ['s'],
     VpnStartServiceChecks: [], VpnStatus: [], VpnTraffic: []
   };
 

@@ -245,27 +245,36 @@ fn http_latency(url: &str, timeout: Duration) -> Result<i64, String> {
 }
 
 // rustls-клиент, зажатый одной версией TLS (для строгих проб T12/T13).
-fn pinned_tls_client(version: &'static rustls::SupportedProtocolVersion, timeout: Duration) -> Option<reqwest::blocking::Client> {
+fn pinned_tls_client(version: &'static rustls::SupportedProtocolVersion, timeout: Duration, dns: Option<(&str, std::net::IpAddr)>) -> Option<reqwest::blocking::Client> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_protocol_versions(&[version])
+    // провайдер выбираем ЯВНО: в сборке могут оказаться и ring (от reqwest),
+    // и aws-lc-rs — без выбора builder паникует прямо в потоке пробы, поток
+    // молча умирает, и стратегия помечается мёртвой
+    let config = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        .with_protocol_versions(&[version])
+        .expect("ring поддерживает TLS 1.2/1.3")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    reqwest::blocking::Client::builder()
+    let mut b = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout)
-        .use_preconfigured_tls(config)
-        .build()
-        .ok()
+        .use_preconfigured_tls(config);
+    if let Some((h, ip)) = dns {
+        b = b.resolve(h, std::net::SocketAddr::new(ip, 443));
+    }
+    b.build().ok()
 }
 
-fn http1_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+fn http1_client(timeout: Duration, dns: Option<(&str, std::net::IpAddr)>) -> Option<reqwest::blocking::Client> {
+    let mut b = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout)
-        .http1_only()
-        .build()
-        .ok()
+        .http1_only();
+    if let Some((h, ip)) = dns {
+        b = b.resolve(h, std::net::SocketAddr::new(ip, 443));
+    }
+    b.build().ok()
 }
 
 #[derive(Clone, Copy)]
@@ -287,29 +296,53 @@ impl Default for HostProbe {
 // TLS 1.3. Возвращает флаги успехов и минимальную задержку среди успешных.
 fn probe_host(url: &str, timeout: Duration) -> HostProbe {
     let mut out = HostProbe::default();
-    let test = |client: Option<reqwest::blocking::Client>| -> Option<i64> {
+    // DNS: у ряда провайдеров системный резолвер для Discord отравлен —
+    // probe падает ещё до TLS, хотя winws честно режет DPI (браузер спасает
+    // свой встроенный DoH). Резолвим через DoH по IP и подключаемся к адресу.
+    let host = crate::geo::url_host(url);
+    let dns = host.as_deref().and_then(|h| crate::geo::doh_resolve(h, Duration::from_secs(3)))
+        .and_then(|ip| host.as_deref().map(|h| (h, ip)));
+    let mut last_err = String::new();
+    let mut test = |client: Option<reqwest::blocking::Client>| -> Option<i64> {
         let client = client?;
         let t0 = Instant::now();
-        let resp = client.get(url).send().ok()?;
+        let resp = match client.get(url).send() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                return None;
+            }
+        };
         let mut sink = Vec::new();
         let _ = resp.take(4096).read_to_end(&mut sink);
         Some(t0.elapsed().as_millis() as i64)
     };
-    if let Some(d) = test(http1_client(timeout)) {
+    if let Some(d) = test(http1_client(timeout, dns)) {
         out.http1 = true;
         out.ms = d;
     }
-    if let Some(d) = test(pinned_tls_client(&rustls::version::TLS12, timeout)) {
+    if let Some(d) = test(pinned_tls_client(&rustls::version::TLS12, timeout, dns)) {
         out.tls12 = true;
         if out.ms < 0 || d < out.ms {
             out.ms = d;
         }
     }
-    if let Some(d) = test(pinned_tls_client(&rustls::version::TLS13, timeout)) {
+    if let Some(d) = test(pinned_tls_client(&rustls::version::TLS13, timeout, dns)) {
         out.tls13 = true;
         if out.ms < 0 || d < out.ms {
             out.ms = d;
         }
+    }
+    if !(out.http1 || out.tls12 || out.tls13) && !last_err.is_empty() {
+        // все пробы мертвы — покажем причину в логе проверки (DNS/таймаут/сброс)
+        let mut s = last_err.as_str();
+        if let Some(i) = s.find(['?', '#']) {
+            s = &s[..i];
+        }
+        if s.len() > 160 {
+            s = &s[..160];
+        }
+        clog(&format!("   🧪 {}: все пробы упали — {}", url, s));
     }
     out
 }

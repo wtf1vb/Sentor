@@ -254,14 +254,25 @@ fn srv_geo_cache() -> &'static Mutex<HashMap<String, SrvGeoEntry>> {
 // ip-api.com/batch понимает и IP, и домены: до 100 за запрос, ответ в том
 // же порядке. Каскады получают точку страны ВЫХОДА по флагу из имени.
 pub fn servers_geo(state: &AppState) -> HashMap<String, ServerGeo> {
+    servers_geo_for(state, &[])
+}
+
+// servers_geo_for — выборочные координаты: только перечисленные конфиги.
+// Фронт после теста задержки просит гео ТЕПЕРЬ живых ключей — лимиты ip-api
+// не тратятся на мёртвые и непроверенные (маркеры мёртвых всё равно не рисуются).
+pub fn servers_geo_for(state: &AppState, ids: &[String]) -> HashMap<String, ServerGeo> {
     let tools = state.tools();
     let mut out: HashMap<String, ServerGeo> = HashMap::new();
     let list = crate::store::load_vpn_proxies(&tools);
+    let want: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
     let mut hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut pending: Vec<String> = Vec::new();
     let mut cascade_done: std::collections::HashSet<String> = std::collections::HashSet::new();
     for p in &list {
         if p.proto == "warp" {
+            continue;
+        }
+        if !want.is_empty() && !want.contains(p.id.as_str()) {
             continue;
         }
         // Каскад (🇷🇺➜🇪🇸, «🔗Каскад»): точка на глобусе = страна ВЫХОДА
@@ -328,8 +339,9 @@ pub fn servers_geo(state: &AppState) -> HashMap<String, ServerGeo> {
         let chunk = &fetch[start..end];
         start = end;
         let Some(client) = &client else {
-            mark_failed(chunk);
-            continue;
+            // туннеля нет — это «не пробовали», а не «провалилось»: не кэшируем
+            // неудачу, иначе после подъёма туннеля гео 10 минут не дотянулось бы
+            return out;
         };
         let resp = client
             .post("http://ip-api.com/batch?fields=status,country,city,lat,lon,query")
@@ -544,6 +556,54 @@ pub fn services_info() -> VpnServicesInfo {
 
 // probeService — любой HTTP-ответ (даже 403/404) = сервис доступен;
 // таймаут/сброс соединения = заблокирован.
+// url_host — хост из URL без внешних крейтов.
+pub fn url_host(u: &str) -> Option<String> {
+    let s = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))?;
+    let end = s.find('/').unwrap_or(s.len());
+    let h = &s[..end];
+    let h = h.rsplit('@').next().unwrap_or(h); // userinfo на всякий случай
+    let h = h.split(':').next().unwrap_or(h);
+    let h = h.trim_matches(|c| c == '[' || c == ']');
+    if h.is_empty() { None } else { Some(h.to_string()) }
+}
+
+// doh_resolve — DNS-over-HTTPS по IP: системный DNS для доступа к ним не
+// нужен, сертификаты 1.1.1.1/8.8.8.8 валидируются по IP-SAN. Ответы живых
+// записей кэшируются на всё время работы приложения (проб много, лимиты
+// ip-api тут ни при чём — это отдельные резолверы); неудачи не кэшируем.
+pub fn doh_resolve(host: &str, timeout: Duration) -> Option<std::net::IpAddr> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(host) {
+        return v.as_ref().and_then(|s| s.parse().ok());
+    }
+    let cli = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .no_proxy()
+        .build()
+        .ok()?;
+    let mut found: Option<String> = None;
+    for ep in ["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"] {
+        let u = format!("{}?name={}&type=A", ep, host);
+        let Ok(v) = cli.get(&u).header("Accept", "application/dns-json").send() else { continue };
+        let Ok(v) = v.json::<serde_json::Value>() else { continue };
+        if let Some(s) = v.get("Answer").and_then(|a| a.as_array())
+            .and_then(|arr| arr.iter().find(|r| r.get("type").and_then(|t| t.as_i64()) == Some(1)))
+            .and_then(|r| r.get("data").and_then(|d| d.as_str()))
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            .map(|ip| ip.to_string())
+        {
+            found = Some(s);
+            break;
+        }
+    }
+    if let Some(s) = &found {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(host.to_string(), Some(s.clone()));
+    }
+    found.and_then(|s| s.parse().ok())
+}
+
 fn probe_service(name: &str, url: &str, through: bool) -> ServiceCheck {
     let mut sc = ServiceCheck {
         name: name.to_string(),
@@ -559,13 +619,25 @@ fn probe_service(name: &str, url: &str, through: bool) -> ServiceCheck {
         if let Ok(p) = reqwest::Proxy::all(&format!("http://127.0.0.1:{}", crate::conn::vpn_local())) {
             builder = builder.proxy(p);
         }
+    } else if let Some(h) = url_host(url) {
+        // прямой режим: системный DNS может быть отравлен (Discord) — резолвим
+        // через DoH. Через туннель резолвит само ядро — локальная подмена туда
+        // не доезжает, там она и не нужна.
+        if let Some(ip) = doh_resolve(&h, Duration::from_secs(3)) {
+            builder = builder.resolve(&h, std::net::SocketAddr::new(ip, 443));
+        }
     }
     let Ok(client) = builder.build() else {
         return sc;
     };
     let t0 = Instant::now();
-    let Ok(resp) = client.get(url).send() else {
-        return sc;
+    let resp = match client.get(url).send() {
+        Ok(r) => r,
+        Err(e) => {
+            // в «Логах» сразу видно, чем упало: DNS / таймаут / сброс соединения
+            log_add("svc", &format!("{}: {}", name, e));
+            return sc;
+        }
     };
     let resp = resp;
     let mut sink = Vec::new();
