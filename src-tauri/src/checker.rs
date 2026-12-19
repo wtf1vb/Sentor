@@ -13,7 +13,6 @@ use crate::logging::log_add;
 use crate::models::{CheckResult, CheckerState};
 use crate::paths;
 use crate::sysinfo;
-use crate::tools::run_hidden;
 
 struct CheckerInner {
     running: bool,
@@ -24,6 +23,11 @@ struct CheckerInner {
     stop: Option<Arc<AtomicBool>>,
     logs: Vec<String>,
     results: Vec<CheckResult>,
+    total: usize,
+    progress: usize,
+    redo: Vec<String>,
+    loaded: bool,
+    restored: bool,
 }
 
 static CHECKER: Mutex<CheckerInner> = Mutex::new(CheckerInner {
@@ -35,6 +39,11 @@ static CHECKER: Mutex<CheckerInner> = Mutex::new(CheckerInner {
     stop: None,
     logs: Vec::new(),
     results: Vec::new(),
+    total: 0,
+    progress: 0,
+    redo: Vec::new(),
+    loaded: false,
+    restored: false,
 });
 
 fn clog(s: &str) {
@@ -42,8 +51,65 @@ fn clog(s: &str) {
     c.logs.push(s.to_string());
 }
 
-fn append_result(r: CheckResult) {
-    CHECKER.lock().unwrap_or_else(|e| e.into_inner()).results.push(r);
+// результат уникален по имени: при перепроверке неудачных заменяем, а не дублируем
+fn append_result(tools: &Path, r: CheckResult) {
+    {
+        let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = c.results.iter_mut().find(|x| x.name == r.name) {
+            *slot = r;
+        } else {
+            c.results.push(r);
+        }
+        c.progress += 1;
+    }
+    save_last(tools);
+}
+
+// ---- память о последней проверке: <vpn>/checker-last.json ----
+fn last_check_path(tools: &Path) -> std::path::PathBuf {
+    paths::vpn_dir(tools).join("checker-last.json")
+}
+
+fn save_last(tools: &Path) {
+    let snap = {
+        let c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::json!({
+            "total": c.total,
+            "progress": c.progress,
+            "logs": c.logs.clone(),
+            "results": c.results.clone(),
+        })
+    };
+    let _ = std::fs::write(last_check_path(tools), snap.to_string());
+}
+
+// ленивая загрузка при первом открытии окна: past-run результаты показываются
+// сразу, шапка помечает их как «результат прошлой проверки»
+fn maybe_load_last(tools: &Path, c: &mut CheckerInner) {
+    if c.loaded {
+        return;
+    }
+    c.loaded = true;
+    let txt = match std::fs::read_to_string(last_check_path(tools)) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let v: serde_json::Value = match serde_json::from_str(&txt) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let results: Vec<CheckResult> = v.get("results")
+        .and_then(|x| serde_json::from_value(x.clone()).ok())
+        .unwrap_or_default();
+    if results.is_empty() {
+        return;
+    }
+    c.results = results;
+    c.logs = v.get("logs").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or_default();
+    c.total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    c.progress = v.get("progress").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    c.done = true;
+    c.restored = true;
 }
 
 fn is_stopped(flag: &Arc<AtomicBool>) -> bool {
@@ -63,23 +129,37 @@ fn sleep_or_stop(d: Duration, flag: &Arc<AtomicBool>) -> bool {
 }
 
 // CheckerStart запускает проверку всех стратегий.
-pub fn checker_start(tools: &Path, auto_select: bool) -> String {
-    let was_running = sysinfo::process_running(paths::WINWS_NAME);
+pub fn checker_start(tools: &Path, auto_select: bool, only_failed: bool) -> String {
+    let was_running = sysinfo::winws_any_running();
     let prev = paths::selected_strategy(tools);
     let flag = {
         let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
         if c.running {
             return "already".to_string();
         }
+        // «Перепроверить неудачные»: логи чистим, рабочие результаты остаются —
+        // итог и прогресс считаются по всей выборке
+        let redo = if only_failed && !c.results.is_empty() {
+            c.results.iter().filter(|r| !r.ok).map(|r| r.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
         c.running = true;
         c.done = false;
         c.auto = auto_select;
         c.restore = was_running;
         c.prev = prev;
+        c.redo = redo;
+        c.total = 0;
+        c.progress = 0;
+        c.loaded = true;
+        c.restored = false;
         let flag = Arc::new(AtomicBool::new(false));
         c.stop = Some(flag.clone());
         c.logs = Vec::new();
-        c.results = Vec::new();
+        if c.redo.is_empty() {
+            c.results = Vec::new();
+        }
         flag
     };
     let tools_owned = tools.to_path_buf();
@@ -120,7 +200,7 @@ pub fn stop_checker_for_close(tools: &Path) {
     if !running {
         return;
     }
-    let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+    crate::tools::kill_winws();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let still = CHECKER.lock().unwrap_or_else(|e| e.into_inner()).running;
@@ -129,7 +209,7 @@ pub fn stop_checker_for_close(tools: &Path) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+    crate::tools::kill_winws();
     if !restore || prev.is_empty() {
         return;
     }
@@ -140,15 +220,19 @@ pub fn stop_checker_for_close(tools: &Path) {
 }
 
 pub fn checker_state(tools: &Path) -> CheckerState {
-    let (running, done, logs, results) = {
-        let c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
-        (c.running, c.done, c.logs.clone(), c.results.clone())
+    let (running, done, logs, results, total, progress, restored) = {
+        let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
+        maybe_load_last(tools, &mut c);
+        (c.running, c.done, c.logs.clone(), c.results.clone(), c.total, c.progress, c.restored)
     };
     CheckerState {
         running,
         done,
         logs,
         results,
+        total,
+        progress,
+        restored,
         // чтение файла — ВНЕ мьютекса: диск под CHECKER блокировал бы все
         // операции чекера (и наоборот) на каждый опрос UI
         selected: paths::selected_strategy(tools),
@@ -166,12 +250,13 @@ pub fn apply_strategy(tools: &Path, dir: &Path, name: &str) -> String {
     if !bat.exists() {
         return "❌ Стратегия не найдена".to_string();
     }
-    let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+    crate::tools::kill_winws();
     std::thread::sleep(Duration::from_millis(500));
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("cmd");
     cmd.args(["/c", &bat.display().to_string()])
         .current_dir(dir)
+        .env("NO_UPDATE_CHECK", "1")
         .creation_flags(0x08000000)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -209,12 +294,12 @@ pub fn apply_strategy(tools: &Path, dir: &Path, name: &str) -> String {
     // Не рапортуем об успехе, пока winws реально не появился.
     for _ in 0..16 {
         std::thread::sleep(Duration::from_millis(500));
-        if sysinfo::process_running(paths::WINWS_NAME) {
+        if sysinfo::winws_any_running() {
             crate::tools::save_selected_strategy_pub(tools, name);
             return format!("✅ Профиль выбран и запущен: {}", name);
         }
     }
-    let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+    crate::tools::kill_winws();
     "⚠️ Профиль выбран, но winws не запустился за 8 секунд — смотри панель «Логи»".to_string()
 }
 
@@ -378,27 +463,60 @@ fn finish_stopped(tools: &Path) {
     restore_previous(tools);
 }
 
-// bestStrategy — самый быстрый рабочий профиль; каждая закрытая проба
-// добавляет штраф 500 мс: приоритет у максимально открытого пути в Discord.
-fn best_strategy() -> String {
+// bestStrategy — лучшая стратегия по ВСЕМ качествам.
+// Приоритет №1: работает ВСЁ — YouTube + Discord API + Gateway; счёт = сумма
+// пингов (YT + API + GW) + 500 мс штрафа за каждую закрытую TLS-пробу.
+// Если ни у одного профиля не работает всё — фолбэк на прежнюю логику
+// (самый быстрый рабочий по сумме тех же слагаемых).
+fn best_strategy() -> (String, i64) {
     let c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
-    let mut best = String::new();
-    let mut best_score: i64 = 0;
-    for r in &c.results {
-        if !r.ok || r.latency_ms < 0 {
-            continue;
-        }
+    let api_ok = |r: &CheckResult| r.api_http || r.api_tls12 || r.api_tls13;
+    let gw_ok = |r: &CheckResult| r.gateway_http || r.gateway_tls12 || r.gateway_tls13;
+    let score = |r: &CheckResult| -> i64 {
         let probes = [r.api_http, r.api_tls12, r.api_tls13, r.gateway_http, r.gateway_tls12, r.gateway_tls13]
             .iter()
             .filter(|b| **b)
             .count();
-        let score = r.latency_ms + (6 - probes) as i64 * 500;
-        if best.is_empty() || score < best_score {
+        let mut s: i64 = 0;
+        if r.youtube_ms >= 0 {
+            s += r.youtube_ms;
+        }
+        if api_ok(r) && r.api_ms >= 0 {
+            s += r.api_ms;
+        }
+        if gw_ok(r) && r.gateway_ms >= 0 {
+            s += r.gateway_ms;
+        }
+        s + (6 - probes) as i64 * 500
+    };
+    let mut best = String::new();
+    let mut best_score: i64 = 0;
+    // 1) кандидаты «всё рабочее»
+    for r in &c.results {
+        if !r.ok || r.latency_ms < 0 || !api_ok(r) || !gw_ok(r) || r.youtube_ms < 0 {
+            continue;
+        }
+        let sc = score(r);
+        if best.is_empty() || sc < best_score {
             best = r.name.clone();
-            best_score = score;
+            best_score = sc;
         }
     }
-    best
+    if !best.is_empty() {
+        return (best, best_score);
+    }
+    // 2) фолбэк: просто рабочий (например, YouTube у всех зарезан, а Discord жив)
+    for r in &c.results {
+        if !r.ok || r.latency_ms < 0 {
+            continue;
+        }
+        let sc = score(r);
+        if best.is_empty() || sc < best_score {
+            best = r.name.clone();
+            best_score = sc;
+        }
+    }
+    (best, best_score)
 }
 
 #[derive(Default)]
@@ -411,34 +529,54 @@ struct ProbeRes {
 
 // runStrategyTests — проверка всех стратегий по очереди.
 fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
-    // Go: defer { running=false, done=true } — Drop-гард на все выходы
-    struct Finish;
+    // Go: defer { running=false, done=true } — Drop-гард на все выходы;
+    // заодно сохраняет итоги последней проверки на диск (в т.ч. после «Стоп»)
+    struct Finish(std::path::PathBuf);
     impl Drop for Finish {
         fn drop(&mut self) {
-            let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
-            c.running = false;
-            c.done = true;
+            {
+                let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
+                c.running = false;
+                c.done = true;
+            }
+            save_last(&self.0);
         }
     }
-    let _finish = Finish;
+    let _finish = Finish(tools.to_path_buf());
 
     let (dir, ok) = paths::zapret_dir(tools);
     if !ok {
         clog("❌ Zapret не установлен");
         return;
     }
-    let strats = paths::list_strategies(&dir);
+    let mut strats = paths::list_strategies(&dir);
     if strats.is_empty() {
         clog(&format!("❌ Стратегии (.bat) не найдены в {}", dir.display()));
         return;
     }
+    // перепроверка: гоняем только неудачные, рабочие остаются из прошлого раза
+    let redo_run = {
+        let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
+        let redo = std::mem::take(&mut c.redo);
+        let had = !redo.is_empty();
+        if had {
+            strats.retain(|s| redo.contains(s));
+        }
+        c.total = strats.len();
+        c.progress = 0;
+        had
+    };
     clog("🛑 Останавливаю winws перед проверкой…");
-    let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+    crate::tools::kill_winws();
     if sleep_or_stop(Duration::from_millis(600), &flag) {
         finish_stopped(tools);
         return;
     }
-    clog(&format!("🔎 Проверяю {} стратегий (YouTube + Discord)…", strats.len()));
+    if redo_run {
+        clog(&format!("🔁 Перепроверяю {} неудачных (YouTube + Discord)…", strats.len()));
+    } else {
+        clog(&format!("🔎 Проверяю {} стратегий (YouTube + Discord)…", strats.len()));
+    }
     for s in &strats {
         if is_stopped(&flag) {
             finish_stopped(tools);
@@ -447,15 +585,21 @@ fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
         clog(&format!("▶ {}", s));
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("cmd");
+        // Flowseal 2.0.0+ при каждом запуске стратегии сам лезет в GitHub за
+        // версией и при выходе новой ОТКРЫВАЕТ БРАУЗЕР (utils/check_updates.enabled
+        // лежит в архиве) — при проверке всех стратегий было бы по вкладке на
+        // каждую. NO_UPDATE_CHECK — штатный выключатель service.bat.
         cmd.args(["/c", dir.join(s).display().to_string().as_str()])
             .current_dir(&dir)
+            .env("NO_UPDATE_CHECK", "1")
             .creation_flags(0x08000000);
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 clog(&format!("   ❌ не удалось запустить: {}", e));
-                append_result(CheckResult {
+                append_result(tools, CheckResult {
                     name: s.clone(),
+                    youtube_ms: -1,
                     ..Default::default()
                 });
                 continue;
@@ -486,14 +630,15 @@ fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
             if let Ok(mut c) = child.lock() {
                 let _ = c.kill();
             }
-            let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+            crate::tools::kill_winws();
             finish_stopped(tools);
             return;
         }
-        if !sysinfo::process_running(paths::WINWS_NAME) {
+        if !sysinfo::winws_any_running() {
             clog("   🔴 winws не поднялся");
-            append_result(CheckResult {
+            append_result(tools, CheckResult {
                 name: s.clone(),
+                youtube_ms: -1,
                 ..Default::default()
             });
             if let Ok(mut c) = child.lock() {
@@ -526,7 +671,7 @@ fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
                 if let Ok(mut c) = child.lock() {
                     let _ = c.kill();
                 }
-                let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+                crate::tools::kill_winws();
                 finish_stopped(tools);
                 return;
             }
@@ -554,6 +699,7 @@ fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
         res.gateway_tls12 = pr.gw.tls12;
         res.gateway_tls13 = pr.gw.tls13;
         res.gateway_ms = pr.gw.ms;
+        res.youtube_ms = if pr.yt_err.is_empty() { pr.yt_ms } else { -1 };
         let api_ok = pr.api.http1 || pr.api.tls12 || pr.api.tls13;
         let gw_ok = pr.gw.http1 || pr.gw.tls12 || pr.gw.tls13;
         res.discord_ok = api_ok && gw_ok;
@@ -591,8 +737,8 @@ fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
         } else {
             clog("   🔴 не работает (YouTube, Discord API и Gateway недоступны)");
         }
-        append_result(res);
-        let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+        append_result(tools, res);
+        crate::tools::kill_winws();
         if let Ok(mut c) = child.lock() {
             let _ = c.kill();
         }
@@ -609,11 +755,11 @@ fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
     }
     let auto = CHECKER.lock().unwrap_or_else(|e| e.into_inner()).auto;
     if auto {
-        let best = best_strategy();
+        let (best, best_score) = best_strategy();
         if best.is_empty() {
             clog("⚠️ Рабочих стратегий нет — автоприменять нечего");
         } else {
-            clog(&format!("🏆 Автовыбор лучшего профиля: {}", best));
+            clog(&format!("🏆 Автовыбор лучшего профиля: {} — суммарный пинг YT+API+GW {} мс", best, best_score));
             let (d, ok) = paths::zapret_dir(tools);
             if ok {
                 clog(&apply_strategy(tools, &d, &best));

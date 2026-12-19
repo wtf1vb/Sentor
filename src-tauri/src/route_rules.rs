@@ -18,7 +18,7 @@ const MODE_SELECTIVE: &str = "selective";
 const PRESETS: [&str; 4] = ["youtube", "telegram", "discord", "openai"];
 
 // вшитые списки (go:embed → include_bytes!)
-fn embedded_list(name: &str) -> Option<&'static [u8]> {
+pub(crate) fn embedded_list(name: &str) -> Option<&'static [u8]> {
     match name {
         "ru_direct.lst" => Some(include_bytes!("../assets/route/ru_direct.lst")),
         "svc_youtube.lst" => Some(include_bytes!("../assets/route/svc_youtube.lst")),
@@ -27,6 +27,12 @@ fn embedded_list(name: &str) -> Option<&'static [u8]> {
         "svc_openai.lst" => Some(include_bytes!("../assets/route/svc_openai.lst")),
         "ads_pro.lst.gz" => Some(include_bytes!("../assets/route/ads_pro.lst.gz")),
         "ads_pro.srs" => Some(include_bytes!("../assets/route/ads_pro.srs")),
+        // Sentor DNS: категории фильтрации (dnsengine::LIST_FILES)
+        "ads_multi_normal.lst.gz" => Some(include_bytes!("../assets/route/ads_multi_normal.lst.gz")),
+        "ads_multi_pro.lst.gz" => Some(include_bytes!("../assets/route/ads_multi_pro.lst.gz")),
+        "ads_tif.lst.gz" => Some(include_bytes!("../assets/route/ads_tif.lst.gz")),
+        "ads_gambling.lst.gz" => Some(include_bytes!("../assets/route/ads_gambling.lst.gz")),
+        "ads_phishing.lst.gz" => Some(include_bytes!("../assets/route/ads_phishing.lst.gz")),
         _ => None,
     }
 }

@@ -61,6 +61,16 @@ pub fn process_running_cached(name: &str) -> bool {
     on
 }
 
+// ядро zapret: с релиза 2.0.0 у Flowseal бинарник называется winws2.exe —
+// «запущен» считаем, если крутится любой из двух
+pub fn winws_any_running() -> bool {
+    process_running(crate::paths::WINWS_NAME) || process_running(crate::paths::WINWS2_NAME)
+}
+
+pub fn winws_any_running_cached() -> bool {
+    process_running_cached(crate::paths::WINWS_NAME) || process_running_cached(crate::paths::WINWS2_NAME)
+}
+
 // invalidate_process_cache — сброс закешированного статуса после
 // start/stop: иначе UI ещё до 2 с видит «работает» для убитого процесса
 // (или наоборот), и кнопка переключения реагирует со второго клика.

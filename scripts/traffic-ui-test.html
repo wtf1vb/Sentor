@@ -1,0 +1,4 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Проверка интерфейса трафика Sentor</title>
+<style>body{margin:0}iframe{display:block;width:100%;height:100vh;border:0}</style>
+<script src="./traffic-ui-fixtures.js"></script><iframe id="screen" title="Тестируемый экран трафика"></iframe>
+<script>document.getElementById('screen').src='../frontend/traffic/'+(new URL(location.href).searchParams.get('view')||'connections')+'.html';</script></html>

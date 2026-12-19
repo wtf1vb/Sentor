@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Sentor — graphs</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1118; --panel: #111720; --raised: #19222f; --input: #141d29;
+      --text: #e5ebf4; --muted: #8492a7; --subtle: #56657b;
+      --line: #253143; --soft-line: #1b2533; --accent: #73a7ff;
+      --down: #68d6ab; --up: #91a4ff; --orange: #f0bd76;
+      --hover: #182434; --selected: #1b304a;
+    }
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #f1f4f9; --panel: #ffffff; --raised: #e8eef7; --input: #edf2f8;
+      --text: #243248; --muted: #627187; --subtle: #8390a2;
+      --line: #ced8e6; --soft-line: #e4eaf2; --accent: #286bcc;
+      --down: #168761; --up: #6559cf; --orange: #a56919;
+      --hover: #ecf2fa; --selected: #e0ecfd;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; height: 100dvh; min-height: 480px; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); color: var(--text); font: 13px/1.45 "Segoe UI", system-ui, sans-serif; }
+    body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: radial-gradient(ellipse at 8% 0%, #3379c51c, transparent 45%), radial-gradient(ellipse at 70% -20%, #17ac8a15, transparent 48%); }
+    button, select, input { font: inherit; }
+    button, a, select { -webkit-tap-highlight-color: transparent; }
+    button { color: inherit; cursor: pointer; }
+    a { color: inherit; text-decoration: none; }
+    button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    svg.icon { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
+    .topbar { display: flex; align-items: center; padding: 20px 24px 17px; gap: 14px; }
+    h1 { margin: 0; font-size: 23px; line-height: 1.2; letter-spacing: -.6px; }
+    .top-divider { width: 1px; height: 17px; background: var(--line); }
+    .top-subtitle { color: var(--muted); font-size: 12px; }
+    .top-actions { margin-left: auto; display: flex; align-items: center; gap: 14px; }
+    .demo { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 10px; }
+    .demo::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--orange); }
+    .button { display: inline-flex; gap: 6px; align-items: center; justify-content: center; background: var(--panel); color: var(--text); border: 1px solid var(--line); padding: 6px 9px; border-radius: 6px; font-size: 10.5px; white-space: nowrap; }
+    .button:hover { background: var(--hover); border-color: var(--subtle); }
+    .button svg.icon { width: 13px; height: 13px; }
+    .text-button { border: 0; padding: 0; background: transparent; color: var(--accent); font-size: 10.5px; }
+    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 85px 211px minmax(0, 1fr); border: 1px solid var(--line); border-left: 0; margin: 0 16px 15px; }
+    .rail { border-right: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 60%, transparent); padding: 12px 6px; display: flex; flex-direction: column; gap: 7px; }
+    .rail-item { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; min-height: 53px; border: 0; background: transparent; border-radius: 7px; font-size: 9px; text-align: center; color: var(--muted); line-height: 1.2; }
+    a.rail-item:hover { background: var(--hover); }
+    .rail-item svg.icon { width: 19px; height: 19px; }
+    .rail-item.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); }
+    .rail-item.active::before { content: ""; position: absolute; left: -6px; height: 24px; width: 2px; border-radius: 2px; background: var(--accent); }
+    .rail-bottom { margin-top: auto; color: var(--subtle); font-size: 9px; text-align: center; letter-spacing: 1.3px; }
+    .app-sidebar { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+    .app-search-wrap { padding: 13px 11px 10px; position: relative; }
+    .app-search-wrap svg { position: absolute; left: 21px; top: 23px; width: 13px; height: 13px; color: var(--muted); }
+    .app-search { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px 7px 28px; color: var(--text); background: var(--input); font-size: 10.5px; }
+    input::placeholder { color: var(--muted); }
+    .sidebar-caption { padding: 1px 14px 9px; color: var(--subtle); font-size: 9px; }
+    .app-list { padding: 0 7px; overflow: auto; flex: 1; }
+    .app-row { display: flex; align-items: center; width: 100%; gap: 9px; padding: 10px 7px; border-radius: 7px; border: 1px solid transparent; background: transparent; text-align: left; margin-bottom: 3px; }
+    .app-row:hover { background: var(--hover); }
+    .app-row.active { border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+    .app-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 7px; background: color-mix(in srgb, var(--app-color, var(--accent)) 14%, var(--panel)); color: var(--app-color, var(--accent)); font: 700 12px "Segoe UI", sans-serif; flex: none; }
+    .app-copy { flex: 1; min-width: 0; }
+    .app-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 600; }
+    .app-meta { color: var(--muted); font-size: 10px; margin-top: 3px; display: block; }
+    .app-spark { width: 35px; height: 20px; flex: none; }
+    .sidebar-note { margin: 14px 14px 16px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; line-height: 1.7; }
+    .sidebar-note b { color: var(--text); font-weight: 500; }
+    .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .main-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-color: var(--line) transparent; scrollbar-width: thin; }
+    .page-heading { padding: 19px 20px 15px; display: flex; align-items: center; gap: 15px; }
+    h2 { font-size: 19px; line-height: 1.25; letter-spacing: -.4px; margin: 0; font-weight: 650; }
+    .heading-sub { font-size: 10.5px; color: var(--muted); margin-top: 5px; }
+    .heading-tag { display: flex; align-items: center; gap: 6px; color: var(--muted); border: 1px solid var(--line); border-radius: 20px; padding: 5px 9px; font-size: 10px; margin-left: auto; white-space: nowrap; }
+    .heading-tag i { width: 5px; height: 5px; border-radius: 50%; background: var(--orange); }
+    .controls { padding: 0 20px 17px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .segmented { display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 3px; }
+    .segmented button { font-size: 10.5px; color: var(--muted); border: 0; background: transparent; border-radius: 4px; padding: 4px 10px; }
+    .segmented button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); }
+    select { border: 1px solid var(--line); border-radius: 6px; padding: 6px 23px 6px 8px; font-size: 10.5px; color: var(--text); background: var(--input); cursor: pointer; }
+    .filter-chip { display: inline-flex; align-items: center; gap: 8px; font-size: 10.5px; color: var(--accent); }
+    .filter-chip button { display: inline-flex; background: transparent; padding: 2px; border: 0; color: var(--muted); }
+    .filter-chip svg.icon { width: 12px; height: 12px; }
+    .control-spacer { flex: 1; }
+    .mobile-app { display: none; max-width: 170px; }
+    .metrics { display: grid; grid-template-columns: 1fr 1fr 1fr 1.2fr; padding: 0 20px 18px; gap: 16px; }
+    .metric { border-left: 1px solid var(--line); padding-left: 16px; min-width: 0; }
+    .metric:first-child { padding-left: 0; border-left: 0; }
+    .metric-label { color: var(--muted); font-size: 9px; display: block; margin-bottom: 6px; }
+    .metric-value { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; font: 600 24px/1.15 Consolas, "Cascadia Mono", monospace; font-variant-numeric: tabular-nums; letter-spacing: -.7px; }
+    .metric-value small { font: 10px "Segoe UI", sans-serif; color: var(--muted); letter-spacing: 0; }
+    .metric-sub { font-size: 9px; color: var(--subtle); margin-top: 6px; }
+    .down { color: var(--down); } .up { color: var(--up); }
+    .chart-panel { margin: 0 20px; border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--panel) 85%, transparent); overflow: hidden; }
+    .chart-heading { padding: 13px 15px 8px; display: flex; align-items: center; gap: 15px; flex-wrap: wrap; }
+    h3 { font-size: 12px; margin: 0; font-weight: 600; }
+    .chart-legend { display: flex; gap: 14px; margin-left: auto; }
+    .legend-button { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; color: var(--muted); border: 0; background: transparent; padding: 2px; }
+    .legend-line { display: inline-block; width: 15px; height: 2px; border-radius: 2px; background: currentColor; }
+    .legend-button[aria-pressed="false"] { opacity: .4; }
+    .legend-button[data-direction="down"] .legend-line { color: var(--down); }
+    .legend-button[data-direction="up"] .legend-line { color: var(--up); }
+    .chart-unit { font-size: 9px; color: var(--subtle); padding: 0 15px; }
+    .plot { position: relative; padding: 0 7px 0 0; }
+    #traffic-chart { display: block; width: 100%; height: 255px; cursor: crosshair; touch-action: none; user-select: none; }
+    #traffic-chart .axis { fill: var(--muted); font: 9px "Segoe UI", sans-serif; }
+    #traffic-chart .grid { stroke: var(--line); stroke-width: 1; stroke-dasharray: 3 5; }
+    #traffic-chart .data-line { stroke-width: 2; fill: none; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+    #traffic-chart .hit-area { fill: transparent; }
+    #traffic-chart .selection { fill: color-mix(in srgb, var(--accent) 12%, transparent); stroke: color-mix(in srgb, var(--accent) 40%, transparent); }
+    #traffic-chart .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+    .tooltip { position: absolute; z-index: 3; width: 310px; max-width: calc(100% - 17px); padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); box-shadow: 0 8px 24px #0003; pointer-events: none; font-size: 10px; }
+    .tooltip-time { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 9px; margin-bottom: 8px; }
+    .tooltip-row { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-top: 4px; }
+    .tooltip-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tooltip-row b { flex: none; white-space: nowrap; font: 600 11px Consolas, monospace; }
+    .tooltip-ranking { margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line); }
+    .tooltip-ranking-title { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 8px; color: var(--muted); font-size: 9px; line-height: 1.2; }
+    .tooltip-app-list { display: grid; gap: 5px; }
+    .tooltip-app-row, .tooltip-other { display: grid; grid-template-columns: minmax(0, 1fr) auto 40px; align-items: center; gap: 7px; line-height: 1.2; }
+    .tooltip-app-name { display: flex; align-items: center; gap: 5px; min-width: 0; }
+    .tooltip-app-name .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .tooltip-app-rank { width: 8px; flex: none; color: var(--subtle); font: 9px Consolas, monospace; }
+    .tooltip-app-speed, .tooltip-app-percent { text-align: right; white-space: nowrap; font: 10px/1.2 Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .tooltip-app-percent { color: var(--muted); }
+    .tooltip-other { margin-top: 7px; color: var(--muted); font-size: 9px; }
+    .tooltip-other .tooltip-app-speed, .tooltip-other .tooltip-app-percent { font-size: 9px; }
+    .chart-foot { padding: 9px 14px; border-top: 1px solid var(--soft-line); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 9px; color: var(--subtle); }
+    .key { font: 9px Consolas, monospace; border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; }
+    .peak-strip { margin: 11px 20px 0; display: flex; align-items: center; gap: 9px; padding: 10px 12px; border: 1px solid var(--soft-line); border-radius: 6px; background: color-mix(in srgb, var(--down) 3%, transparent); }
+    .peak-strip > svg { color: var(--down); width: 15px; height: 15px; }
+    .peak-copy { flex: 1; color: var(--muted); font-size: 10px; }
+    .peak-copy b { color: var(--text); font-weight: 500; }
+    .peak-copy .peak-time { color: var(--subtle); margin-left: 8px; }
+    .selection-bar { display: flex; align-items: center; gap: 9px; margin: 18px 20px 10px; min-height: 20px; }
+    .selection-bar strong { font-size: 11px; font-weight: 500; }
+    .selection-bar span { color: var(--muted); font-size: 9.5px; }
+    .selection-bar button { margin-left: auto; }
+    .analysis-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.02fr); gap: 13px; margin: 0 20px 19px; }
+    .analysis-panel { border: 1px solid var(--line); border-radius: 7px; background: color-mix(in srgb, var(--panel) 65%, transparent); overflow: hidden; min-width: 0; }
+    .panel-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 12px 13px 10px; }
+    .panel-heading h3 { font-size: 11px; }
+    .panel-heading > span { font-size: 9px; color: var(--subtle); text-align: right; }
+    .ranking { padding: 0 6px 5px; }
+    .rank-row { width: 100%; display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 8px; background: transparent; border: 1px solid transparent; text-align: left; border-radius: 5px; }
+    .rank-row:hover { background: var(--hover); }
+    .rank-row.active { background: var(--selected); border-color: var(--line); }
+    .rank-index { font: 10px Consolas, monospace; color: var(--subtle); text-align: center; }
+    .rank-name { display: flex; align-items: center; gap: 6px; font-size: 10.5px; margin-bottom: 6px; min-width: 0; }
+    .rank-dot { display: inline-block; width: 5px; height: 5px; background: var(--app-color); border-radius: 50%; flex: none; }
+    .rank-name .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rank-percent { color: var(--subtle); font-size: 9px; margin-left: auto; }
+    .rank-track { height: 3px; border-radius: 3px; background: var(--raised); overflow: hidden; }
+    .rank-track i { display: block; height: 100%; background: var(--app-color); border-radius: 3px; opacity: .8; }
+    .rank-value { font: 10.5px Consolas, monospace; text-align: right; color: var(--text); min-width: 64px; }
+    .rank-value small { display: block; font-size: 9px; color: var(--muted); margin-top: 4px; }
+    .panel-note { padding: 8px 13px 10px; color: var(--subtle); font-size: 9px; border-top: 1px solid var(--soft-line); }
+    .destination-list { padding: 0 6px 5px; }
+    .destination-row { width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 7px; border: 0; border-top: 1px solid var(--soft-line); background: transparent; text-align: left; }
+    .destination-row:first-child { border-top: 0; }
+    .destination-row:hover { background: var(--hover); }
+    .destination-copy { min-width: 0; flex: 1; }
+    .destination-host { display: block; color: var(--text); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .destination-app { display: block; font-size: 9px; color: var(--muted); margin-top: 3px; }
+    .destination-value { font: 10px Consolas, monospace; color: var(--down); white-space: nowrap; }
+    .destination-row > svg.icon { width: 11px; height: 11px; color: var(--subtle); }
+    .destination-detail { border-top: 1px solid var(--line); padding: 11px 13px; background: var(--selected); }
+    .destination-detail-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .destination-detail-top strong { font-size: 10.5px; font-weight: 500; overflow-wrap: anywhere; }
+    .close-button { display: inline-flex; border: 0; padding: 2px; background: transparent; color: var(--muted); }
+    .close-button svg.icon { width: 13px; height: 13px; }
+    .facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 9.5px; margin: 0; }
+    .facts dt { color: var(--muted); } .facts dd { margin: 0; overflow-wrap: anywhere; }
+    .statusbar { border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 13px; min-height: 32px; color: var(--subtle); font-size: 9px; flex-wrap: wrap; }
+    .statusbar a { color: var(--accent); }
+    .empty { color: var(--muted); font-size: 10px; padding: 20px 8px; text-align: center; }
+    @media (min-width: 1600px) { .main-scroll { padding: 0 12px; } #traffic-chart { height: 310px; } .page-heading { padding-top: 23px; } .metrics { padding-bottom: 23px; } }
+    @media (max-width: 1200px) {
+      .workspace { grid-template-columns: 76px 190px minmax(0, 1fr); margin: 0 10px 10px; }
+      .page-heading { padding: 17px 15px 13px; }
+      .controls { padding: 0 15px 15px; }
+      .metrics { padding: 0 15px 16px; gap: 11px; }
+      .metric { padding-left: 11px; }
+      .metric-value { font-size: 21px; }
+      .chart-panel { margin-left: 15px; margin-right: 15px; }
+      .peak-strip { margin-left: 15px; margin-right: 15px; }
+      .analysis-grid { margin-left: 15px; margin-right: 15px; }
+      .selection-bar { margin-left: 15px; margin-right: 15px; }
+      .peak-copy .peak-time { display: none; }
+      .app-spark { display: none; }
+    }
+    @media (max-width: 960px) {
+      .workspace { grid-template-columns: 69px 175px minmax(0, 1fr); }
+      .rail-item { font-size: 8px; }
+      .metric-value { font-size: 20px; }
+      #traffic-chart { height: 215px; }
+      .analysis-grid { grid-template-columns: 1fr; }
+      .heading-tag { display: none; }
+      .peak-strip { flex-wrap: wrap; }
+      .peak-strip .text-button { margin-left: 24px; }
+      .chart-heading { gap: 8px; }
+      .chart-legend { gap: 8px; }
+    }
+    @media (max-width: 760px) {
+      .workspace { grid-template-columns: 60px minmax(0, 1fr); margin: 0 7px 7px; }
+      .app-sidebar { display: none; }
+      .rail { padding-left: 3px; padding-right: 3px; }
+      .rail-item { font-size: 7.5px; }
+      .rail-item.active::before { left: -3px; }
+      .topbar { padding: 15px 14px 13px; }
+      h1 { font-size: 20px; } h2 { font-size: 17px; }
+      .top-subtitle, .top-divider, .demo { display: none; }
+      .mobile-app { display: block; }
+      .filter-chip { display: none !important; }
+      .page-heading { padding: 16px 12px 12px; }
+      .controls { padding-left: 12px; padding-right: 12px; gap: 7px; }
+      .control-spacer { display: none; }
+      .segmented button { padding-left: 8px; padding-right: 8px; }
+      .metrics { padding-left: 12px; padding-right: 12px; }
+      .chart-panel { margin-left: 12px; margin-right: 12px; }
+      .chart-heading { padding-left: 11px; padding-right: 11px; }
+      .chart-unit { padding-left: 11px; }
+      .chart-legend { margin-left: 0; }
+      .chart-foot .keyboard-hint { display: none; }
+      .peak-strip { margin-left: 12px; margin-right: 12px; }
+      .selection-bar { margin-left: 12px; margin-right: 12px; flex-wrap: wrap; }
+      .analysis-grid { margin-left: 12px; margin-right: 12px; }
+      .statusbar .status-extra { display: none; }
+    }
+    @media (max-width: 560px) {
+      .metrics { grid-template-columns: 1fr 1fr; row-gap: 13px; }
+      .metric:nth-child(3) { border-left: 0; padding-left: 0; }
+    }
+  </style>
+<link rel="stylesheet" href="./live.css">
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true"><defs>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="pie" viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11H10ZM14 2v8h8a9 9 0 0 0-8-8Z"/></symbol>
+    <symbol id="bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M4 8a9 9 0 1 1-1 7M3 3v6h6"/></symbol>
+  </defs></svg>
+
+  <header class="topbar"><h1>Трафик</h1><span class="top-divider"></span><span class="top-subtitle">Сетевой мониторинг</span><div class="top-actions"><span class="demo">Системный мониторинг</span></div></header>
+  <div class="workspace">
+    <nav class="rail" aria-label="Разделы трафика">
+      <a class="rail-item" href="./connections.html"><svg class="icon"><use href="#globe"/></svg>Соединения</a>
+      <span class="rail-item active" aria-current="page"><svg class="icon"><use href="#activity"/></svg>График</span>
+      <span class="rail-item"><svg class="icon"><use href="#pie"/></svg>Использование</span>
+      <span class="rail-item"><svg class="icon"><use href="#bell"/></svg>Оповещения</span>
+      <span class="rail-bottom">SENTOR</span>
+    </nav>
+    <aside class="app-sidebar" aria-label="Фильтр по приложению">
+      <div class="app-search-wrap"><svg class="icon"><use href="#search"/></svg><input class="app-search" id="app-search" placeholder="Найти приложение…" aria-label="Поиск приложения"></div>
+      <div class="sidebar-caption" id="sidebar-caption">Загружено за выбранный период</div>
+      <div class="app-list" id="app-list"></div>
+      <div class="sidebar-note"><b>От всплеска — к приложению</b><br>Выбери момент или выдели участок на графике. Ниже появятся приложения и назначения за это время.</div>
+    </aside>
+    <main class="main">
+      <div class="main-scroll" id="main-scroll">
+        <div class="page-heading"><div><h2>Нагрузка сети</h2><div class="heading-sub">Сколько передали, когда был пик и кто использовал сеть</div></div><span class="heading-tag"><i></i>Пример записи · 18:42</span></div>
+        <div class="controls">
+          <div class="segmented" aria-label="Период графика"><button data-range="300" aria-pressed="true">5 мин</button><button data-range="900" aria-pressed="false">15 мин</button><button data-range="3600" aria-pressed="false">1 час</button></div>
+          <select class="mobile-app" id="mobile-app" aria-label="Выбрать приложение"></select>
+          <span class="filter-chip" id="filter-chip" hidden><span id="filter-name"></span><button id="clear-app" aria-label="Показать все приложения"><svg class="icon"><use href="#close"/></svg></button></span>
+          <span class="control-spacer"></span>
+          <select id="unit" aria-label="Единицы скорости"><option value="mbps">Мбит/с</option><option value="MBps">МБ/с</option></select>
+          <button class="button" id="reset"><svg class="icon"><use href="#reset-icon"/></svg>Сброс</button>
+        </div>
+        <div class="metrics" aria-live="polite">
+          <div class="metric"><span class="metric-label" id="down-label">Загрузка сейчас</span><div class="metric-value down"><span id="down-value"></span><small class="speed-unit">Мбит/с</small></div><div class="metric-sub" id="down-sub"></div></div>
+          <div class="metric"><span class="metric-label" id="up-label">Отдача сейчас</span><div class="metric-value up"><span id="up-value"></span><small class="speed-unit">Мбит/с</small></div><div class="metric-sub" id="up-sub"></div></div>
+          <div class="metric"><span class="metric-label">Пик загрузки</span><div class="metric-value"><span id="peak-value"></span><small class="speed-unit">Мбит/с</small></div><div class="metric-sub" id="peak-sub"></div></div>
+          <div class="metric"><span class="metric-label" id="volume-label">Получено за 5 минут</span><div class="metric-value"><span id="volume-value"></span><small id="volume-unit"></small></div><div class="metric-sub" id="volume-sub"></div></div>
+        </div>
+        <section class="chart-panel" aria-label="График загрузки и отдачи">
+          <div class="chart-heading"><h3 id="chart-title">Вся система</h3><div class="chart-legend" aria-label="Линии графика"><button class="legend-button" data-direction="down" aria-pressed="true"><i class="legend-line"></i>Загрузка ↓</button><button class="legend-button" data-direction="up" aria-pressed="true"><i class="legend-line"></i>Отдача ↑</button></div></div>
+          <div class="chart-unit" id="chart-unit">Мбит/с · общая шкала</div>
+          <div class="plot" id="plot"><svg id="traffic-chart" tabindex="0" role="group" aria-label="График скорости. Стрелки влево и вправо выбирают момент, Enter фиксирует его, Escape сбрасывает выбор."></svg><div class="tooltip" id="tooltip" hidden></div></div>
+          <div class="chart-foot"><span>Клик — момент · Потяни мышью — участок времени</span><span class="keyboard-hint"><span class="key">←</span> <span class="key">→</span> момент · <span class="key">Enter</span> выбрать · <span class="key">Esc</span> сброс</span></div>
+        </section>
+        <div class="peak-strip"><svg class="icon"><use href="#activity"/></svg><div class="peak-copy" id="peak-copy"></div><button class="text-button" id="show-peak">Разобрать пик →</button></div>
+        <div class="selection-bar" aria-live="polite"><strong id="selection-title">Весь период</strong><span id="selection-description"></span><button class="text-button" id="clear-selection" hidden>Убрать выделение</button></div>
+        <div class="analysis-grid">
+          <section class="analysis-panel" aria-label="Вклад приложений"><div class="panel-heading"><h3>Кто использовал сеть</h3><span id="ranking-mode">Объём загрузки</span></div><div class="ranking" id="ranking"></div><div class="panel-note">Клик по приложению покажет его график. Доли рассчитаны по загрузке.</div></section>
+          <section class="analysis-panel" aria-label="Назначения трафика"><div class="panel-heading"><h3>Куда шёл трафик</h3><span id="destination-mode">Получено за период</span></div><div class="destination-list" id="destinations"></div><div class="destination-detail" id="destination-detail" hidden></div><div class="panel-note">Клик по назначению — записанный расход и маршрут.</div></section>
+        </div>
+      </div>
+      <footer class="statusbar"><span id="sample-note"></span><span class="status-extra">Системные измерения · сохранение последнего часа</span><a href="./connections.html">Соединения ↗</a></footer>
+    </main>
+  </div>
+
+  <script src="./live.js"></script>
+<script src="./graphs.js"></script>
+</body>
+</html>

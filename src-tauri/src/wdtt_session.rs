@@ -649,6 +649,10 @@ pub fn connect(server: &PwdttServer) -> Result<(), String> {
     };
     let state = a.state::<Arc<crate::state::AppState>>();
     let tools = state.tools();
+    let vk_cookie = match crate::vk_account::load_session_cookie(&tools) {
+        Ok(cookie) => cookie,
+        Err(e) => return Err(fail(format!("❌ VK: {}", e))),
+    };
 
     {
         let mut g = WDTT.lock().unwrap_or_else(|e| e.into_inner());
@@ -722,6 +726,16 @@ pub fn connect(server: &PwdttServer) -> Result<(), String> {
     };
 
     let mut cmd = std::process::Command::new(&core_exe);
+    // Keep the DPAPI-protected session in Sentor's store. The core receives it
+    // only in its process environment and chooses cookie auth for this run.
+    cmd.env_remove("WDTT_VK_COOKIE_HEADER")
+        .env("WDTT_VK_USE_COOKIES", if vk_cookie.is_some() { "1" } else { "0" });
+    if let Some(cookie) = vk_cookie.as_deref() {
+        cmd.env("WDTT_VK_COOKIE_HEADER", cookie);
+        pwdtt_log_add("INFO", "VK-авторизация: личный аккаунт");
+    } else {
+        pwdtt_log_add("INFO", "VK-авторизация: анонимный режим");
+    }
     cmd.args([
         "-peer",
         server.peer.as_str(),

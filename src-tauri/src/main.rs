@@ -6,9 +6,15 @@ mod adsdns;
 mod checker;
 mod commands;
 mod conn;
+mod dns;
+mod dnsconfig;
+mod dnsengine;
+mod dnsupstream;
 mod cqstt_session;
 mod geo;
 mod happcrypt;
+mod httpdebug;
+mod httphttps;
 mod logging;
 mod models;
 mod paths;
@@ -21,9 +27,13 @@ mod subfetch;
 mod subparse;
 mod sysinfo;
 mod sysproxy;
+mod traffic;
+mod traffic_monitor;
+mod trafsys;
 mod tools;
 mod vpnconfig;
 mod vpnlinks;
+mod vk_account;
 mod warp;
 mod wdtt;
 mod wdtt_session;
@@ -40,6 +50,11 @@ static CHECKER_MODE: AtomicBool = AtomicBool::new(false);
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    if args.len() == 3 && args[1] == "--https-pac-guard" {
+        httphttps::run_pac_guard(&args[2]);
+        return;
+    }
+
     // Счётный релей Telegram — отдельный лёгкий процесс без GUI:
     // Sentor.exe --relay <listenPort> <backendPort> <statsFile>
     if args.len() > 4 && args[1] == "--relay" {
@@ -47,8 +62,8 @@ fn main() {
         return;
     }
 
-    // DNS-блокировщик рекламы — отдельный лёгкий процесс без GUI:
-    // Sentor.exe --adsdns <toolsDir>
+    // Локальный DNS-резолвер (DNS-защита «всегда» + профили Sentor DNS) —
+    // отдельный лёгкий процесс без GUI: Sentor.exe --adsdns <toolsDir>
     if args.len() > 2 && args[1] == "--adsdns" {
         adsdns::run_dns_process(&args[2]);
         return;
@@ -93,6 +108,12 @@ fn main() {
                 // и счётные релеи продолжают работать. Окно проверки закрывается
                 // молча — но синхронно глушим winws от прерванного теста и
                 // возвращаем прежний профиль; «Выход» в трее ставит TRAY_EXIT.
+                // Окно входа VK — временное дочернее окно: его нужно реально
+                // закрывать после успешного входа, иначе close() только прячет
+                // его из-за общего правила главного окна.
+                if window.label() == "pwdtt-vk-login" {
+                    return;
+                }
                 if CHECKER_MODE.load(Ordering::Relaxed) || window.label() == "checker" {
                     let state = window.app_handle().state::<std::sync::Arc<state::AppState>>();
                     let tools = state.tools();
@@ -120,7 +141,11 @@ fn main() {
             // если процесс упал с включённым системным прокси — вернуть настройки
             let state = app.state::<std::sync::Arc<state::AppState>>();
             let tools = state.tools();
+            if !is_checker {
+                vk_account::cleanup_stale_login_profile(&tools);
+            }
             conn::load_vpn_ports(&tools);
+            if !is_checker { httphttps::restore_pac(); }
             sysproxy::cleanup_stale_system_proxy(&tools);
             // блокировка рекламы «всегда»: тумблер ON → поднять/подхватить
             // DNS-блокировщик; OFF → убрать хвосты (наши DNS на адаптерах)
@@ -147,6 +172,23 @@ fn main() {
             if !is_checker {
                 std::thread::spawn(wdtt_session::startup_cleanup);
                 std::thread::spawn(cqstt_session::startup_cleanup);
+                // вкладка «Трафик»: постоянный опрос clash-API sing-box (дешёвый, когда ядро не живо)
+                std::thread::spawn(crate::traffic::start_collector);
+                crate::traffic_monitor::start();
+                // системный счётчик трафика всей ОС: ETW Kernel-Network + DNS +
+                // TCP-таблицы + адаптеры (checker-инстанс не нужен и конфликтовал бы
+                // по имени ETW-сессии)
+                std::thread::spawn(crate::trafsys::start);
+                crate::httphttps::ensure_on_startup();
+                // Sentor DNS: резолвер — отдельный процесс, его сообщения
+                // приходят по каналу управления и попадают в общий журнал
+                {
+                    let tools = tools.clone();
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        crate::dns::import_events(&tools);
+                    });
+                }
             }
             // TgWsProxy переживает закрытие приложения — если он работает,
             // сразу поднимаем счётный релей, чтобы порт и счётчик не отваливались
@@ -187,7 +229,8 @@ fn main() {
                     tauri::WebviewUrl::App("index.html".into()),
                 )
                 .title("Sentor")
-                .inner_size(1020.0, 700.0)
+                 .inner_size(1020.0, 700.0)
+                 .visible(!args.iter().any(|arg| arg == "--background"))
                 .center()
                 .build()?;
                 let _ = w.eval(probe_js);
@@ -237,6 +280,9 @@ fn main() {
             commands::pwdtt_send_captcha,
             commands::pwdtt_status,
             commands::pwdtt_log,
+            commands::pwdtt_vk_account_status,
+            commands::pwdtt_vk_account_login,
+            commands::pwdtt_vk_account_logout,
             // cqstt
             commands::cqstt_servers,
             commands::cqstt_save_server,
@@ -258,6 +304,7 @@ fn main() {
             commands::vpn_add_subscription,
             commands::vpn_add_warp_config,
             commands::vpn_connect,
+            commands::vpn_check_skip,
             commands::vpn_disconnect,
             commands::vpn_export_warp_conf,
             commands::vpn_import_warp_conf,
@@ -273,9 +320,44 @@ fn main() {
             commands::vpn_geo,
             commands::vpn_servers_geo,
             commands::vpn_servers_geo_for,
+            commands::traffic_state,
+            commands::traffic_chart,
+            commands::traffic_usage,
+            commands::traffic_icons,
+            commands::traffic_sys_state,
+            commands::traffic_sys_chart,
+            commands::traffic_sys_usage,
+            commands::traffic_report,
+            commands::traffic_monitor_chart,
+            commands::traffic_alerts,
+            commands::traffic_save_rule,
+            commands::traffic_alert_action,
+            commands::traffic_check_rule,
+            commands::http_debug_state,
+            commands::http_debug_start,
+            commands::http_debug_stop,
+            commands::http_debug_clear,
+            commands::http_debug_detail,
+            commands::http_debug_firewall,
+            commands::http_debug_https,
             commands::vpn_services,
             commands::vpn_flags,
             commands::vpn_start_service_checks,
+            // Sentor DNS
+            commands::dns_state,
+            commands::dns_journal,
+            commands::dns_chart,
+            commands::dns_clear_journal,
+            commands::dns_select_profile,
+            commands::dns_create_profile,
+            commands::dns_set_server,
+            commands::dns_set_filter,
+            commands::dns_set_rule,
+            commands::dns_remove_rule,
+            commands::dns_set_logging,
+            commands::dns_prune_rules,
+            commands::dns_set_power,
+            commands::dns_compare,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -292,6 +374,8 @@ fn graceful_exit(app: &tauri::AppHandle) {
     }
     let state = app.state::<std::sync::Arc<state::AppState>>();
     let tools = state.tools();
+    httpdebug::passive::stop();
+    httphttps::shutdown();
     // VPN не должен переживать закрытие приложения: иначе после смерти ядра
     // весь трафик системы пойдёт в мёртвый локальный порт — «интернет отвалится»
     state.conn.stop(app);
@@ -303,6 +387,9 @@ fn graceful_exit(app: &tauri::AppHandle) {
             cqstt_session::shutdown();
     // временные ядра «Теста задержки» тоже не должны переживать выход
     ping::vpn_ping_kill_all();
+    // Завершить свою ETW-сессию: фиксированное имя понадобится следующему запуску.
+    trafsys::stop();
+    let _ = traffic_monitor::persist();
     // Сохраняем базу счётчика релея: следующий запуск продолжит с корректного места.
     {
         let mut st = state.traffic.lock().unwrap_or_else(|e| e.into_inner());

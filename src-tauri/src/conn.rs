@@ -23,6 +23,10 @@ use crate::sysproxy;
 
 static VPN_LOCAL: AtomicI32 = AtomicI32::new(10808);
 static VPN_API: AtomicI32 = AtomicI32::new(19093);
+// «Остановить проверку и подключиться» на фазе «Проверяю трафик через туннель…»:
+// пропустить стресс-докачку и зафиксировать подключение сразу (сбрасывается
+// в начале каждой проверки)
+pub static VPN_CHECK_SKIP: AtomicBool = AtomicBool::new(false);
 
 pub fn vpn_local() -> i32 {
     let p = VPN_LOCAL.load(Ordering::Relaxed);
@@ -956,12 +960,18 @@ pub fn stop(&self, app: &AppHandle) {
         }
         // 3) честная проверка трафика через прокси (force — без проверки:
         // пользователь уже увидел «Сервер недоступен» и нажал кнопку)
-        let (_ok, probe_ms, _probe_reason) = if force {
+        let (_ok, probe_ms, probe_reason) = if force {
             self.set_step_for(app, &flag, "⏳ Подключаюсь без проверки трафика…");
             (true, 0, String::new())
         } else {
+            VPN_CHECK_SKIP.store(false, Ordering::Relaxed);
             self.set_step_for(app, &flag, "⏳ Проверяю трафик через туннель…");
-            let r = vpn_probe_through_proxy(local_port);
+            let r = vpn_probe_through_proxy(local_port, &flag);
+            // «Остановить» в окне проверки: stop() уже погасил попытку — тихо выходим,
+            // иначе fail_for_opt перебил бы чистый дисконнект ошибкой
+            if Self::interrupted(&flag) {
+                return;
+            }
             if !r.0 {
                 self.fail_for_opt(
                     app,
@@ -979,6 +989,8 @@ pub fn stop(&self, app: &AppHandle) {
         let mut msg = format!("✅ Подключено: {} [{}]", p.name, core_label);
         if force {
             msg += " · проверка трафика пропущена (принудительное подключение)";
+        } else if probe_reason == "__skip" {
+            msg += " · проверка трафика пропущена по кнопке";
         } else if probe_ms > 4000 {
             msg += &format!(" ⚠️ туннель очень медленный ({} мс) — сервер перегружен или душится, попробуй другой ключ", probe_ms);
         }
@@ -1200,7 +1212,11 @@ pub fn attach_to_job(job: windows_sys::Win32::Foundation::HANDLE, pid: u32) {
 
 // Как в Throne (URLTest холодного конфига дважды): первый запрос через
 // непрогретое ядро часто падает — пробуем несколько раз. Возвращает задержку.
-pub fn vpn_probe_through_proxy(local_port: i32) -> (bool, i64, String) {
+pub fn vpn_probe_through_proxy(local_port: i32, stop_flag: &Arc<AtomicBool>) -> (bool, i64, String) {
+    let stop = || stop_flag.load(Ordering::Relaxed);
+    if stop() {
+        return (false, 0, "__stop".into());
+    }
     if !port_open(local_port) {
         return (false, 0, "локальный порт ядра не отвечает".into());
     }
@@ -1223,6 +1239,21 @@ pub fn vpn_probe_through_proxy(local_port: i32) -> (bool, i64, String) {
         Ok(px) => px,
         Err(e) => return (false, 0, e.to_string()),
     };
+    let px_stress = match reqwest::Proxy::all(&proxy) {
+        Ok(px) => px,
+        Err(e) => return (false, 0, e.to_string()),
+    };
+    // стресс-клиент с коротким таймаутом: докачка раньше шла 5-секундным клиентом —
+    // TLS-рукопожатие на свежем туннеле рвалось по таймауту, все воркеры падали
+    // с Err и «0 КБ» на живом ключе
+    let stress_client = match reqwest::blocking::Client::builder()
+        .proxy(px_stress)
+        .timeout(Duration::from_secs(6))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => client.clone(),
+    };
     let https_client = match reqwest::blocking::Client::builder()
         .proxy(px_https)
         .timeout(Duration::from_secs(10))
@@ -1233,6 +1264,9 @@ pub fn vpn_probe_through_proxy(local_port: i32) -> (bool, i64, String) {
     };
     let mut reason = String::new();
     for _ in 0..3 {
+        if stop() {
+            return (false, 0, "__stop".into());
+        }
         let t0 = Instant::now();
         let resp = client.get("http://www.gstatic.com/generate_204").send();
         match resp {
@@ -1247,6 +1281,12 @@ pub fn vpn_probe_through_proxy(local_port: i32) -> (bool, i64, String) {
                 let mut https_err = String::new();
                 let mut https_ok = false;
                 for _ in 0..3 {
+                    if stop() {
+                        return (false, 0, "__stop".into());
+                    }
+                    if VPN_CHECK_SKIP.load(Ordering::Relaxed) {
+                        return (true, 0, "__skip".into());
+                    }
                     match https_client.get("https://www.google.com/generate_204").send() {
                         Ok(r2) => {
                             let st2 = r2.status().as_u16();
@@ -1270,7 +1310,13 @@ pub fn vpn_probe_through_proxy(local_port: i32) -> (bool, i64, String) {
                     return (false, 0, https_err);
                 }
                 let _ = status;
-                let (n, secs) = throughput_stress(&client, 6, 256 * 1024, Duration::from_secs(8));
+                let (n, secs) = throughput_stress(&stress_client, 4, 256 * 1024, Duration::from_secs(12), stop_flag.clone());
+                if stop() {
+                    return (false, 0, "__stop".into());
+                }
+                if VPN_CHECK_SKIP.load(Ordering::Relaxed) {
+                    return (true, 0, "__skip".into());
+                }
                 if n < 512 * 1024 {
                     return (
                         false,
@@ -1291,18 +1337,40 @@ pub fn vpn_probe_through_proxy(local_port: i32) -> (bool, i64, String) {
 
 // throughputStress — стресс-проверка канала под нагрузкой: workers параллельных
 // докачек через один и тот же прокси.
-pub fn throughput_stress(client: &reqwest::blocking::Client, workers: usize, per_worker: u64, deadline: Duration) -> (u64, f64) {
+pub fn throughput_stress(
+    client: &reqwest::blocking::Client,
+    workers: usize,
+    per_worker: u64,
+    deadline: Duration,
+    stop_flag: Arc<AtomicBool>,
+) -> (u64, f64) {
     use std::sync::atomic::AtomicU64;
+    // три источника: если exit-узел режет один домен (например,
+    // speed.cloudflare.com), воркер после трёх подряд ошибок уходит на следующий.
+    // Второй — plain HTTP: вообще без TLS-рукопожатия. Чанки маленькие: общий
+    // таймаут клиента действует на весь запрос, крупный чанк на медленном
+    // старте туннеля не успевает и портит живой ключ нулём.
+    const URLS: [&str; 3] = [
+        "https://speed.cloudflare.com/__down?bytes=131072",
+        "http://ipv4.download.thinkbroadband.com/512KB.zip",
+        "https://proof.ovh.net/files/1MB.dat",
+    ];
     let total = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
     let mut handles = Vec::new();
     for _ in 0..workers {
         let client = client.clone();
         let total = total.clone();
+        let stop_flag = stop_flag.clone();
         handles.push(std::thread::spawn(move || {
             let deadline_t = Instant::now() + deadline;
-            while Instant::now() < deadline_t {
-                let resp = client.get("https://speed.cloudflare.com/__down?bytes=262144").send();
+            let mut errs = 0; // подряд идущие ошибки; 3 — смена источника
+            let mut ui = 0usize;
+            while Instant::now() < deadline_t && ui < URLS.len() {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let resp = client.get(URLS[ui]).send();
                 match resp {
                     Ok(r) => {
                         let n = r
@@ -1310,13 +1378,28 @@ pub fn throughput_stress(client: &reqwest::blocking::Client, workers: usize, per
                             .map(|b| b.len().min(per_worker as usize) as u64)
                             .unwrap_or(0);
                         total.fetch_add(n, Ordering::Relaxed);
-                        // качаем следующий чанк до дедлайна: раньше обе ветки
-                        // match делали break — «цикл» жил ровно одну итерацию
                         if n == 0 {
-                            break;
+                            errs += 1;
+                            if errs >= 3 {
+                                ui += 1;
+                                errs = 0;
+                                continue;
+                            }
+                        } else {
+                            errs = 0;
                         }
                     }
-                    Err(_) => break,
+                    // одиночный сбой на холодном туннеле — не повод бросать воркер:
+                    // ретраи до дедлайна, источник меняем только после трёх подряд
+                    Err(_) => {
+                        errs += 1;
+                        if errs >= 3 {
+                            ui += 1;
+                            errs = 0;
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
                 }
             }
         }));

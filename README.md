@@ -43,7 +43,8 @@
 
 ### 🧰 Прочее
 
-- 🚫 **Блокировка рекламы во всей системе** — локальный DNS-резолвер (список Hagezi PRO + свой), с fallback на исходные DNS
+- 🌐 **Sentor DNS** — вкладка выбора DNS: провайдеры (Cloudflare, Google, AdGuard, Quad9, NextDNS, Mullvad, Control D или свой сервер) по DoH / DoT / обычному DNS, профили, замер «Найти лучший DNS», свои правила, журнал и график запросов
+- 🚫 **Блокировка рекламы во всей системе** — тот же локальный DNS-резолвер: вшитые списки HaGeZi и Phishing Army по шести категориям, «Блокировать всегда» из настроек VPN; не ответивший шифрованный DNS сменяется обычным (с предупреждением во вкладке), в конце цепочки — исходные DNS адаптеров
 - 🗺 **Маршрутизация:** «всё через VPN» / «РФ напрямую» / избирательный режим (пресеты YouTube, Telegram, Discord, OpenAI)
 - 🌍 Гео на глобусе, флаги стран, проверки доступности сервисов, счётчики трафика
 - 🧷 Трей, single-instance, стражи прокси/DNS (восстановление системных настроек после краха)
@@ -91,6 +92,15 @@ go build -o SentorWarp.exe .
 `.enc` (они вшиваются в exe): положи исходники в `src-tauri/assets/happcrypt/`
 и выполни `cargo run --bin encrypt-keymat`.
 
+Вкладка «Sentor DNS» генерируется из макета: разметка, стили и оформление —
+`design/dns/Sentor-DNS.html`, данные и действия — `frontend/dns/source/dns.js`.
+Сгенерированные `frontend/dns/dns.html` и `dns.js` руками не правятся.
+
+```bash
+python3 scripts/build-dns-ui.py   # пересобрать вкладку из макета
+node scripts/dns-ui-headless.mjs  # сценарий кликов в headless Edge (нужен Node 22+)
+```
+
 ---
 
 ## ⌨️ Командная строка
@@ -111,15 +121,19 @@ Sentor.exe --checker    окно «Проверка стратегий»
 
 ```
 ├── frontend/            # UI — единый index.html (вшивается в exe)
+│   └── dns/             # вкладка «Sentor DNS»: dns.html + dns.js (генерируются), source/dns.js — исходник
 ├── src-tauri/           # бэкенд (Rust)
-│   ├── src/             # сессии VPN/туннелей, DNS-блокировщик, подписки
+│   ├── src/             # сессии VPN/туннелей, DNS-резолвер (dns*.rs), подписки
 │   │   └── bin/         # encrypt-keymat — шифрование keymat в *.enc
 │   ├── assets/          # вшиваемые бинарники и ресурсы (see include_bytes!)
 │   │   ├── vpn/         # sing-box, xray, wintun.dll, SentorWarp.exe
 │   │   ├── cqstt/       # ядро CSQTT
 │   │   ├── wdtt/        # ядро WDTT
-│   │   └── happcrypt/   # keymat расшифровки клиентских ссылок (*.enc)
+│   │   ├── happcrypt/   # keymat расшифровки клиентских ссылок (*.enc)
+│   │   └── route/       # сжатые списки доменов DNS-фильтров (*.lst.gz), ads_pro.srs
 │   └── build.rs         # манифест exe (requireAdministrator)
+├── design/dns/          # макет вкладки «Sentor DNS» (Sentor-DNS.html)
+├── scripts/             # build-dns-ui.py — вкладка из макета; dns-ui-* — сценарий кликов
 ├── warp-helper/         # SentorWarp.exe (Go, amneziawg-go 1.5)
 └── release/             # готовая сборка (в git не входит)
 ```
@@ -140,6 +154,8 @@ Sentor.exe --checker    окно «Проверка стратегий»
 | csqtt-client | ядро CSQTT | закрытый бинарник поставщика | — |
 | TG WS Proxy | прокси Telegram | закрытый бинарник | — |
 | [warp-config-ru](https://github.com/AppsGanin/warp-config-ru) | параметры генерации WARP (маски I1, DNS) | заимствованы константы | MIT |
+| [HaGeZi dns-blocklists](https://github.com/hagezi/dns-blocklists) | списки доменов DNS-фильтров: Multi NORMAL, Multi PRO, TIF, Gambling | upstream, отсортированы и сжаты | см. репозиторий |
+| [Phishing Army](https://github.com/mitchellkrogza/Phishing-Database) | список фишинговых доменов | upstream, отсортирован и сжат | см. репозиторий |
 
 ---
 

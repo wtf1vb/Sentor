@@ -380,7 +380,7 @@ pub fn vpn_ping_through(state: &crate::state::AppState, id: &str) -> i64 {
         return -1;
     }
     if st.test_throughput.unwrap_or(false) {
-        let (n, secs) = crate::conn::throughput_stress(&client, 1, 128 * 1024, Duration::from_secs(5));
+        let (n, secs) = crate::conn::throughput_stress(&client, 2, 128 * 1024, Duration::from_secs(8), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         if n < 128 * 1024 {
             log_add("ping", &format!("throughput: {} КБ за {:.1} с — ключ не качает", n / 1024, secs));
             if let Ok(mut c) = child_arc.lock() {

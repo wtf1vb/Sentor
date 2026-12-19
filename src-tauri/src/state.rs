@@ -38,6 +38,8 @@ pub struct AppState {
     pub pwdtt_store: Mutex<()>,
     // сериализует read-modify-write cqstt.json
     pub cqstt_store: Mutex<()>,
+    // сериализует read-modify-write dns.json (профили Sentor DNS)
+    pub dns_store: Mutex<()>,
     // менеджер подключения (Go vpnConnManager)
     pub conn: std::sync::Arc<crate::conn::ConnManager>,
 }
@@ -50,6 +52,7 @@ impl AppState {
             vpn_store: Mutex::new(()),
             pwdtt_store: Mutex::new(()),
             cqstt_store: Mutex::new(()),
+            dns_store: Mutex::new(()),
             conn: std::sync::Arc::new(crate::conn::ConnManager::new()),
         }
     }

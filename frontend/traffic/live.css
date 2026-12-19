@@ -1,0 +1,17 @@
+#live-status { flex: none; padding: 3px 24px 6px; color: var(--muted); font-size: 10px; min-height: 21px; }
+#live-status.error, #capture-error { color: var(--red); }
+.rail-item { cursor: pointer; }
+.app-icon img { width: 24px; height: 24px; object-fit: contain; }
+.capture-dialog { width: min(760px, calc(100vw - 24px)); max-height: calc(100dvh - 36px); color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; font: 12px/1.7 'Segoe UI', sans-serif; overflow: auto; }
+.capture-dialog::backdrop { background: #0009; }
+.capture-title { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.capture-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.capture-dialog details { padding: 12px 0; border-block: 1px solid var(--line); }
+.capture-dialog p { color: var(--muted); }
+.usage-pages { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 8px; color: var(--muted); font-size: 10px; }
+.usage-pages[hidden] { display: none; }
+.usage-pages .button { padding: 4px 8px; min-width: 28px; }
+.app-sidebar .usage-pages { flex: none; border-top: 1px solid var(--line); }
+.destination-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.destination-apps { max-height: 320px; overflow-y: auto; }
+@media (max-width: 700px) { #live-status { padding-inline: 14px; } #capture-settings { font-size: 9px; } }

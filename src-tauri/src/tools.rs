@@ -54,18 +54,25 @@ pub fn embedded(name: &str) -> Option<&'static [u8]> {
 // вывода. Читаем байты: вывод cmd-утилит не UTF-8 (cp866) — lossy.
 fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
     s: R,
-    tx: std::sync::mpsc::Sender<String>,
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut s = s;
         let _ = s.read_to_end(&mut buf);
-        let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+        let _ = tx.send(buf);
     })
 }
 
 // runHidden: таймаут 30 с — sc/taskkill в теории могут зависнуть.
 pub fn run_hidden(exe: &str, args: &[&str]) -> Result<String, String> {
+    run_hidden_code(exe, args).map(|(out, _)| String::from_utf8_lossy(&out).to_string())
+}
+
+// То же, но с кодом возврата и выводом байтами: успех netsh проверяется по
+// коду (текст зависит от языка системы), а сам текст нужно раскодировать из
+// OEM-кодировки — lossy-UTF-8 его уже испортил бы
+pub fn run_hidden_code(exe: &str, args: &[&str]) -> Result<(Vec<u8>, Option<i32>), String> {
     use std::os::windows::process::CommandExt;
     use std::sync::mpsc;
     let mut cmd = std::process::Command::new(exe);
@@ -74,7 +81,7 @@ pub fn run_hidden(exe: &str, args: &[&str]) -> Result<String, String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let mut readers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     if let Some(s) = child.stdout.take() {
         readers.push(spawn_pipe_reader(s, tx.clone()));
@@ -84,9 +91,9 @@ pub fn run_hidden(exe: &str, args: &[&str]) -> Result<String, String> {
     }
     drop(tx);
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+    let code = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.code(),
             Ok(None) => {
                 if Instant::now() > deadline {
                     let _ = child.kill();
@@ -94,11 +101,12 @@ pub fn run_hidden(exe: &str, args: &[&str]) -> Result<String, String> {
                     for r in readers {
                         let _ = r.join();
                     }
-                    let mut out = String::new();
+                    let mut out = Vec::new();
                     while let Ok(s) = rx.try_recv() {
-                        out.push_str(&s);
+                        out.extend_from_slice(&s);
                     }
-                    let tail = out.trim();
+                    let tail = String::from_utf8_lossy(&out);
+                    let tail = tail.trim();
                     if tail.is_empty() {
                         return Err(format!("{} не дождались (таймаут)", exe));
                     }
@@ -108,15 +116,15 @@ pub fn run_hidden(exe: &str, args: &[&str]) -> Result<String, String> {
             }
             Err(e) => return Err(e.to_string()),
         }
-    }
+    };
     for r in readers {
         let _ = r.join();
     }
-    let mut out = String::new();
+    let mut out = Vec::new();
     while let Ok(s) = rx.try_recv() {
-        out.push_str(&s);
+        out.extend_from_slice(&s);
     }
-    Ok(out)
+    Ok((out, code))
 }
 
 // unloadWinDivert выгружает драйвер: после принудительной остановки winws
@@ -315,8 +323,14 @@ fn unzip_flatten(data: &[u8], dest: &Path) -> Result<(), String> {
 
 // ---------- zapret ----------
 
+// глушим ядро под обоими именами: winws.exe (≤1.10.x) и winws2.exe (zapret2 в 2.0.0+)
+pub fn kill_winws() {
+    let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+    let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS2_NAME]);
+}
+
 pub fn install_zapret(tools: &Path) -> String {
-    if sysinfo::process_running(paths::WINWS_NAME) {
+    if sysinfo::winws_any_running() {
         return "❌ Сначала останови Zapret (winws запущен)".into();
     }
     let Some(blob) = embedded("zapret.zip") else {
@@ -339,7 +353,7 @@ pub fn install_zapret(tools: &Path) -> String {
 }
 
 pub fn update_zapret(app: Option<&AppHandle>, tools: &Path) -> String {
-    if sysinfo::process_running(paths::WINWS_NAME) {
+    if sysinfo::winws_any_running() {
         return "❌ Сначала останови Zapret (winws запущен)".into();
     }
     let (tag, assets) = match github_release(GITHUB_ZAPRET_RELEASE) {
@@ -370,10 +384,19 @@ pub fn update_zapret(app: Option<&AppHandle>, tools: &Path) -> String {
         }
         let _ = e;
     }
-    if paths::find_file(&stage, paths::WINWS_NAME, 4).as_os_str().is_empty() {
+    // в архиве может быть как winws.exe (≤1.10.x), так и winws2.exe (zapret2 в 2.0.0+)
+    let found = {
+        let f = paths::find_file(&stage, paths::WINWS_NAME, 4);
+        if f.as_os_str().is_empty() {
+            paths::find_file(&stage, paths::WINWS2_NAME, 4)
+        } else {
+            f
+        }
+    };
+    if found.as_os_str().is_empty() {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_dir_all(&stage);
-        return format!("❌ В архиве нет {} — обновление отменено, старая версия сохранена", paths::WINWS_NAME);
+        return "❌ В архиве нет winws.exe/winws2.exe — обновление отменено, старая версия сохранена".into();
     }
     unload_win_divert();
     let old = PathBuf::from(format!("{}.old", dest.display()));
@@ -529,21 +552,31 @@ pub fn start_strategy(state: &crate::state::AppState, name: &str) -> String {
     if !bat.exists() {
         return "❌ Стратегия не найдена".into();
     }
-    if paths::find_file(&dir, paths::WINWS_NAME, 2).as_os_str().is_empty() {
+    let core = {
+        let f = paths::find_file(&dir, paths::WINWS_NAME, 2);
+        if f.as_os_str().is_empty() {
+            paths::find_file(&dir, paths::WINWS2_NAME, 2)
+        } else {
+            f
+        }
+    };
+    if core.as_os_str().is_empty() {
         return format!(
-            "❌ winws.exe не найден в {} — похоже, антивирус удалил его. Добавь папку в исключения антивируса и снова нажми «Установить»",
+            "❌ winws.exe/winws2.exe не найден в {} — похоже, антивирус удалил его. Добавь папку в исключения антивируса и снова нажми «Установить»",
             dir.display()
         );
     }
     // Переключение стратегии = перезапуск: иначе processRunning увидит старый
     // winws и отрапортует успех, не запустив новый профиль.
-    if sysinfo::process_running(paths::WINWS_NAME) {
-        let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+    if sysinfo::winws_any_running() {
+        kill_winws();
         std::thread::sleep(Duration::from_millis(400));
     }
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("cmd");
-    cmd.args(["/c", &bat.display().to_string()]).current_dir(&dir).creation_flags(0x08000000);
+    // NO_UPDATE_CHECK: встроенная проверка обновлений Flowseal (2.0.0+) иначе
+    // открывает браузер при выходе новой версии
+    cmd.args(["/c", &bat.display().to_string()]).current_dir(&dir).env("NO_UPDATE_CHECK", "1").creation_flags(0x08000000);
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     log_add("zapret", &format!("запуск стратегии: {}", name));
     let mut child = match cmd.spawn() {
@@ -561,22 +594,20 @@ pub fn start_strategy(state: &crate::state::AppState, name: &str) -> String {
     });
     for _ in 0..16 {
         std::thread::sleep(Duration::from_millis(500));
-        if sysinfo::process_running(paths::WINWS_NAME) {
+        if sysinfo::winws_any_running() {
             save_selected_strategy(&tools, name);
             return format!("✅ Запущено: {}", name);
         }
     }
-    let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
+    kill_winws();
     "⚠️ winws не запустился за 8 секунд — смотри панель «Логи» (если драйвер завис после переустановки, помогает перезагрузка ПК)".into()
 }
 
 pub fn stop_zapret() -> String {
-    if !sysinfo::process_running(paths::WINWS_NAME) {
+    if !sysinfo::winws_any_running() {
         return "winws.exe и так не запущен".into();
     }
-    if let Err(e) = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]) {
-        return format!("❌ Не удалось остановить: {}", e);
-    }
+    kill_winws();
     log_add("zapret", "остановлено");
     "✅ Остановлено".into()
 }

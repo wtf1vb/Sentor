@@ -1,0 +1,728 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Sentor — использование трафика · макет</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1118; --panel: #111720; --raised: #19222f; --input: #141d29;
+      --text: #e5ebf4; --muted: #8492a7; --subtle: #63738a;
+      --line: #253143; --soft-line: #1b2533; --accent: #73a7ff;
+      --down: #68d6ab; --up: #91a4ff; --orange: #f0bd76;
+      --hover: #182434; --selected: #1b304a; --previous: #465369;
+      --steam: #71adeb; --edge: #63c9ac; --code: #b4a1f1;
+      --ayu: #d39adf; --system: #d9b67e; --opencode: #7ca5ad;
+    }
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #f1f4f9; --panel: #fff; --raised: #e8eef7; --input: #edf2f8;
+      --text: #243248; --muted: #627187; --subtle: #748297;
+      --line: #ced8e6; --soft-line: #e4eaf2; --accent: #286bcc;
+      --down: #168761; --up: #6559cf; --orange: #a56919;
+      --hover: #ecf2fa; --selected: #e0ecfd; --previous: #bfcbdb;
+      --steam: #347ab8; --edge: #198766; --code: #8361c9;
+      --ayu: #ab5bb8; --system: #a57a34; --opencode: #43838e;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; height: 100dvh; min-height: 480px; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); color: var(--text); font: 13px/1.45 "Segoe UI", system-ui, sans-serif; }
+    body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: radial-gradient(ellipse at 8% 0%, #3379c51c, transparent 45%), radial-gradient(ellipse at 72% -20%, #17ac8a12, transparent 48%); }
+    button, input, select { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    button:disabled { opacity: .3; cursor: default; }
+    a { color: inherit; text-decoration: none; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    input::placeholder { color: var(--muted); }
+    svg.icon { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
+    .topbar { display: flex; align-items: center; gap: 14px; padding: 20px 24px 17px; }
+    h1 { margin: 0; font-size: 23px; line-height: 1.2; letter-spacing: -.6px; }
+    .top-divider { width: 1px; height: 17px; background: var(--line); }
+    .top-subtitle { color: var(--muted); font-size: 12px; }
+    .top-actions { margin-left: auto; display: flex; align-items: center; gap: 14px; }
+    .demo { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 10px; }
+    .demo::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--orange); }
+    .button { display: inline-flex; gap: 6px; align-items: center; justify-content: center; background: var(--panel); color: var(--text); border: 1px solid var(--line); padding: 6px 9px; border-radius: 6px; font-size: 10.5px; white-space: nowrap; }
+    .button:hover:not(:disabled) { background: var(--hover); border-color: var(--subtle); }
+    .button svg.icon { width: 13px; height: 13px; }
+    .text-button { border: 0; padding: 1px 0; background: transparent; color: var(--accent); font-size: 10.5px; }
+    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 85px 211px minmax(0, 1fr); border: 1px solid var(--line); border-left: 0; margin: 0 16px 15px; }
+    .rail { border-right: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 60%, transparent); padding: 12px 6px; display: flex; flex-direction: column; gap: 7px; }
+    .rail-item { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; min-height: 53px; border: 0; background: transparent; border-radius: 7px; font-size: 9px; text-align: center; color: var(--muted); line-height: 1.2; }
+    a.rail-item:hover { background: var(--hover); }
+    .rail-item svg.icon { width: 19px; height: 19px; }
+    .rail-item.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); }
+    .rail-item.active::before { content: ""; position: absolute; left: -6px; height: 24px; width: 2px; border-radius: 2px; background: var(--accent); }
+    .rail-bottom { margin-top: auto; color: var(--subtle); font-size: 9px; text-align: center; letter-spacing: 1.3px; }
+    .app-sidebar { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+    .app-search-wrap { padding: 13px 11px 10px; position: relative; }
+    .app-search-wrap > svg { position: absolute; left: 21px; top: 23px; width: 13px; height: 13px; color: var(--muted); }
+    .app-search { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px 7px 28px; color: var(--text); background: var(--input); font-size: 10.5px; }
+    .sidebar-caption { padding: 1px 14px 10px; color: var(--subtle); font-size: 9px; }
+    .app-list { padding: 0 7px; overflow: auto; flex: 1; }
+    .app-row { display: flex; align-items: center; width: 100%; gap: 9px; padding: 10px 7px; border-radius: 7px; border: 1px solid transparent; background: transparent; text-align: left; margin-bottom: 3px; }
+    .app-row:hover { background: var(--hover); }
+    .app-row.active { border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+    .app-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 7px; background: color-mix(in srgb, var(--app-color, var(--accent)) 14%, var(--panel)); color: var(--app-color, var(--accent)); font-size: 12px; font-weight: 700; flex: none; }
+    .app-copy { flex: 1; min-width: 0; }
+    .app-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 600; }
+    .app-meta { display: block; color: var(--muted); font-size: 10px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    .sidebar-note { margin: 14px 14px 16px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; line-height: 1.7; }
+    .sidebar-note b { color: var(--text); font-weight: 500; }
+    .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .main-scroll { flex: 1; min-height: 0; overflow: auto; padding: 21px 22px 23px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+    .page-heading { display: flex; align-items: center; gap: 15px; margin-bottom: 16px; }
+    h2 { font-size: 23px; line-height: 1.2; letter-spacing: -.6px; margin: 0; font-weight: 650; }
+    .heading-sub { font-size: 11px; color: var(--muted); margin-top: 6px; }
+    .heading-actions { display: flex; gap: 7px; margin-left: auto; }
+    .controls { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin-bottom: 10px; }
+    .segmented { display: inline-flex; align-items: center; gap: 3px; border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 3px; }
+    .segmented button { font-size: 10.5px; color: var(--muted); border: 0; background: transparent; border-radius: 4px; padding: 4px 10px; white-space: nowrap; }
+    .segmented button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); }
+    .period-nav { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+    .period-nav .button { padding: 5px; }
+    .period-nav svg { width: 12px; height: 12px; }
+    .period-label { padding: 0 3px; color: var(--text); font-size: 10.5px; text-align: center; min-width: 150px; font-variant-numeric: tabular-nums; }
+    .select-label { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 10px; }
+    select { border: 1px solid var(--line); border-radius: 6px; padding: 6px 22px 6px 8px; color: var(--text); background: var(--input); font-size: 10.5px; cursor: pointer; max-width: 100%; }
+    .mobile-app { display: none; max-width: 170px; }
+    .report-scope { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-height: 23px; margin-bottom: 13px; color: var(--muted); font-size: 10px; }
+    .scope-comparison { margin-left: auto; color: var(--subtle); font-size: 9px; }
+    .chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 7px; border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line)); border-radius: 5px; background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--accent); font-size: 9.5px; }
+    .chip button { display: inline-flex; border: 0; padding: 0; color: var(--muted); background: transparent; }
+    .chip svg { width: 11px; height: 11px; }
+    .summary { display: grid; grid-template-columns: 1.35fr 1fr 1fr 1.15fr; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 16px; background: linear-gradient(105deg, color-mix(in srgb, var(--accent) 7%, var(--panel)), var(--panel) 60%); overflow: hidden; }
+    .metric { position: relative; min-width: 0; padding: 17px 18px; }
+    .metric + .metric::before { content: ""; position: absolute; left: 0; top: 19px; bottom: 19px; width: 1px; background: var(--line); }
+    .metric-label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; margin-bottom: 9px; }
+    .metric-label svg { width: 12px; height: 12px; }
+    .metric-value { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font: 600 27px/1.2 Consolas, "Cascadia Mono", monospace; font-variant-numeric: tabular-nums; letter-spacing: -.7px; }
+    .metric-value small { color: var(--muted); font: 11px "Segoe UI", sans-serif; letter-spacing: 0; }
+    .metric-total .metric-value { font-size: 33px; }
+    .metric-sub { color: var(--subtle); font-size: 9px; margin-top: 8px; overflow-wrap: anywhere; }
+    .down { color: var(--down); } .up { color: var(--up); }
+    .delta { white-space: nowrap; font: 10px Consolas, monospace; }
+    .delta.more { color: var(--orange); } .delta.less { color: var(--muted); }
+    .metric-leader { border: 0; background: transparent; text-align: left; width: 100%; height: 100%; padding: 0; }
+    .metric-leader:hover .leader-name { color: var(--accent); }
+    .leader-name { display: block; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .leader-share { display: flex; gap: 5px; align-items: baseline; margin-top: 6px; font: 600 22px/1.2 Consolas, monospace; }
+    .leader-share small { color: var(--muted); font: 9px "Segoe UI", sans-serif; }
+    .overview { display: grid; grid-template-columns: minmax(0, 2.15fr) minmax(205px, 1fr); gap: 14px; margin-bottom: 13px; align-items: stretch; }
+    .panel { border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--panel) 88%, transparent); min-width: 0; }
+    .panel-heading { padding: 14px 15px 12px; display: flex; align-items: flex-start; gap: 10px; justify-content: space-between; flex-wrap: wrap; }
+    h3 { font-size: 12px; font-weight: 600; margin: 0; }
+    .panel-sub { font-size: 9px; color: var(--subtle); margin-top: 4px; }
+    .chart-legend { display: flex; align-items: center; gap: 11px; font-size: 9px; color: var(--muted); flex-wrap: wrap; }
+    .chart-legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .legend-box { width: 6px; height: 6px; border-radius: 2px; background: var(--previous); }
+    .legend-box.down { background: var(--down); } .legend-box.up { background: var(--up); }
+    .history-plot { position: relative; height: 218px; margin: 2px 14px 0 9px; }
+    .plot-unit { position: absolute; left: 5px; top: -3px; font-size: 9px; color: var(--subtle); }
+    .y-axis { position: absolute; left: 0; top: 13px; bottom: 33px; width: 37px; }
+    .y-tick { position: absolute; right: 5px; transform: translateY(50%); font: 9px Consolas, monospace; color: var(--subtle); }
+    .plot-grid { position: absolute; left: 38px; right: 0; top: 13px; bottom: 33px; pointer-events: none; }
+    .grid-line { position: absolute; width: 100%; border-top: 1px dashed var(--line); }
+    .history-bars { position: absolute; left: 38px; right: 0; top: 13px; bottom: 0; display: grid; gap: 3px; }
+    .bucket { display: flex; flex-direction: column; padding: 0; min-width: 0; border: 0; border-radius: 4px; color: var(--muted); background: transparent; }
+    .bucket:hover, .bucket:focus-visible { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+    .bucket[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 11%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent); }
+    .bar-slot { display: flex; position: relative; justify-content: center; align-items: flex-end; gap: 3px; height: calc(100% - 33px); width: 100%; padding: 0 16%; }
+    .bar-previous { width: 29%; background: var(--previous); border-radius: 2px 2px 0 0; opacity: .75; flex: none; }
+    .bar-current { width: 64%; max-width: 28px; border-radius: 3px 3px 0 0; display: flex; flex-direction: column-reverse; overflow: hidden; flex: none; }
+    .bar-down { display: block; width: 100%; background: var(--down); }
+    .bar-up { display: block; width: 100%; background: var(--up); }
+    .bucket:hover .bar-current { filter: brightness(1.15); }
+    .bucket-label { width: 100%; height: 33px; padding-top: 10px; font-size: 9px; white-space: nowrap; }
+    .history-bars.dense { gap: 1px; }
+    .dense .bar-slot { padding: 0 7%; gap: 1px; }
+    .dense .bucket-label { font-size: 8px; }
+    .history-tooltip { position: absolute; z-index: 5; width: 285px; max-width: calc(100% - 10px); padding: 11px 12px; border: 1px solid var(--line); background: var(--panel); box-shadow: 0 10px 26px #0003; border-radius: 7px; pointer-events: none; font-size: 10px; }
+    .tooltip-heading { display: flex; gap: 8px; justify-content: space-between; color: var(--muted); font-size: 9px; margin-bottom: 7px; }
+    .tooltip-total { font: 600 16px Consolas, monospace; margin-bottom: 4px; }
+    .tooltip-previous { color: var(--subtle); font-size: 9px; margin-bottom: 8px; }
+    .tooltip-title { color: var(--muted); padding-top: 7px; border-top: 1px solid var(--line); font-size: 9px; margin-bottom: 6px; }
+    .tooltip-list { display: grid; gap: 5px; }
+    .tooltip-app { display: grid; grid-template-columns: minmax(0, 1fr) auto 38px; align-items: center; gap: 7px; font-size: 9px; }
+    .tooltip-app-name { display: flex; align-items: center; gap: 5px; min-width: 0; }
+    .tooltip-app-name .name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .dot { display: inline-block; width: 5px; height: 5px; background: var(--app-color, var(--accent)); border-radius: 50%; flex: none; }
+    .tooltip-number { white-space: nowrap; text-align: right; font: 9px Consolas, monospace; }
+    .tooltip-share { color: var(--muted); }
+    .chart-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--soft-line); padding: 10px 14px; color: var(--subtle); font-size: 9px; }
+    .chart-foot .text-button { font-size: 9px; }
+    .mix-content { padding: 0 15px 13px; }
+    .donut-wrap { display: flex; justify-content: center; padding: 0 0 12px; }
+    .donut { width: 119px; height: 119px; border-radius: 50%; display: grid; place-items: center; background: var(--line); }
+    .donut-center { width: 85px; height: 85px; border-radius: 50%; background: var(--panel); display: flex; flex-direction: column; justify-content: center; align-items: center; }
+    .donut-number { font: 600 18px/1.2 Consolas, monospace; letter-spacing: -.4px; }
+    .donut-label { margin-top: 3px; font-size: 8px; color: var(--muted); }
+    .mix-legend { display: grid; gap: 2px; }
+    .mix-row { display: grid; grid-template-columns: 5px minmax(0, 1fr) auto; gap: 7px; align-items: center; padding: 5px 0; background: transparent; text-align: left; border: 0; width: 100%; font-size: 10px; }
+    button.mix-row:hover { color: var(--accent); }
+    .mix-row .name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .mix-row .share { font: 10px Consolas, monospace; color: var(--muted); }
+    .mix-row.other { color: var(--subtle); font-size: 9px; }
+    .insight { display: flex; align-items: center; gap: 10px; padding: 11px 13px; border: 1px solid var(--soft-line); border-radius: 6px; background: color-mix(in srgb, var(--accent) 3%, transparent); margin-bottom: 18px; }
+    .insight > svg { color: var(--accent); width: 17px; height: 17px; }
+    .insight-copy { flex: 1; color: var(--muted); font-size: 10px; }
+    .insight-copy b { color: var(--text); font-weight: 500; }
+    .insight .text-button { flex: none; }
+    .breakdown-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
+    .breakdown-heading h3 { font-size: 13px; }
+    .breakdown-heading span { color: var(--subtle); font-size: 9px; }
+    .detail-grid { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(245px, 1fr); gap: 14px; align-items: start; }
+    .rank-panel { overflow: hidden; }
+    .rank-context { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 13px 14px 11px; }
+    .rank-context h4 { margin: 0; font-size: 11px; font-weight: 600; }
+    .rank-context span { font-size: 9px; color: var(--subtle); }
+    .table-row { display: grid; grid-template-columns: minmax(120px, 1.5fr) repeat(3, minmax(53px, .8fr)) 58px 65px; gap: 8px; align-items: center; padding: 11px 13px; }
+    .table-header { border-top: 1px solid var(--soft-line); border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--raised) 38%, transparent); color: var(--muted); }
+    .table-header button { border: 0; padding: 0; background: transparent; text-align: right; color: inherit; font-size: 9px; }
+    .table-header button.active { color: var(--accent); }
+    .table-header > span { font-size: 9px; }
+    .table-header > span:not(:first-child) { text-align: right; }
+    .rank-row { width: 100%; border: 0; border-bottom: 1px solid var(--soft-line); background: transparent; color: var(--text); text-align: left; }
+    .rank-row:last-child { border-bottom: 0; }
+    .rank-row:hover { background: var(--hover); }
+    .rank-row.active { background: var(--selected); }
+    .rank-app { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .rank-app .app-icon { width: 25px; height: 25px; font-size: 11px; border-radius: 6px; }
+    .rank-app-copy { min-width: 0; flex: 1; }
+    .rank-app-name { font-size: 10.5px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+    .rank-app-exe { color: var(--subtle); font-size: 8px; margin-top: 2px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+    .table-number { font: 10px Consolas, monospace; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .rank-share { font: 10px Consolas, monospace; text-align: right; }
+    .share-track { display: block; width: 100%; height: 2px; margin-top: 5px; border-radius: 2px; overflow: hidden; background: var(--raised); }
+    .share-track i { display: block; height: 100%; background: var(--app-color); }
+    .table-note { display: flex; align-items: center; gap: 8px; justify-content: space-between; flex-wrap: wrap; border-top: 1px solid var(--line); padding: 9px 13px; color: var(--subtle); font-size: 9px; }
+    .table-note .text-button { font-size: 9px; }
+    .destinations { padding: 0 7px 4px; }
+    .destination { display: flex; align-items: center; gap: 9px; width: 100%; border: 0; border-top: 1px solid var(--soft-line); background: transparent; padding: 10px 7px; text-align: left; }
+    .destination:first-child { border-top: 0; }
+    .destination:hover { background: var(--hover); }
+    .destination.active { background: var(--selected); border-radius: 4px; }
+    .destination-copy { flex: 1; min-width: 0; }
+    .destination-host { display: block; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .destination-meta { display: block; color: var(--subtle); font-size: 9px; margin-top: 3px; }
+    .destination-amount { text-align: right; white-space: nowrap; font: 10px Consolas, monospace; }
+    .destination-amount small { color: var(--subtle); display: block; margin-top: 4px; font-size: 9px; }
+    .destination > svg { width: 11px; height: 11px; color: var(--subtle); }
+    .destination-detail { padding: 12px 14px; border-top: 1px solid var(--line); background: var(--selected); border-radius: 0 0 7px 7px; }
+    .destination-detail-top { display: flex; gap: 8px; align-items: start; justify-content: space-between; margin-bottom: 9px; }
+    .destination-detail-top strong { font-size: 10.5px; font-weight: 500; overflow-wrap: anywhere; }
+    .close-button { display: inline-flex; border: 0; padding: 0; background: transparent; color: var(--muted); }
+    .close-button svg { width: 13px; height: 13px; }
+    .facts { display: grid; grid-template-columns: auto 1fr; gap: 5px 10px; font-size: 9.5px; margin: 0; }
+    .facts dt { color: var(--muted); } .facts dd { margin: 0; overflow-wrap: anywhere; }
+    .destination-apps { margin-top: 10px; display: grid; gap: 4px; }
+    .destination-app { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: var(--text); border: 0; background: transparent; padding: 4px 0; font-size: 9.5px; text-align: left; }
+    .destination-app:hover { color: var(--accent); }
+    .destination-app > span:last-child { font: 9px Consolas, monospace; white-space: nowrap; }
+    .panel-note { padding: 9px 14px; color: var(--subtle); font-size: 9px; border-top: 1px solid var(--soft-line); }
+    .statusbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 13px; min-height: 32px; border-top: 1px solid var(--line); color: var(--subtle); font-size: 9px; flex-wrap: wrap; }
+    .statusbar a { color: var(--accent); }
+    .empty { color: var(--muted); text-align: center; font-size: 10px; padding: 24px 9px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+    @media (min-width: 1600px) {
+      .main-scroll { padding: 25px 30px; }
+      .history-plot { height: 243px; }
+      .overview { grid-template-columns: minmax(0, 2.6fr) minmax(260px, 1fr); }
+      .metric { padding-top: 20px; padding-bottom: 20px; }
+      .metric-total .metric-value { font-size: 37px; }
+      .table-row { padding-top: 13px; padding-bottom: 13px; }
+    }
+    @media (max-width: 1350px) { .detail-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 1200px) {
+      .workspace { grid-template-columns: 76px 190px minmax(0, 1fr); margin: 0 10px 10px; }
+      .main-scroll { padding: 18px 16px; }
+      .summary { grid-template-columns: 1.2fr 1fr 1fr; }
+      .metric:last-child { display: none; }
+      .metric { padding: 15px 14px; }
+      .metric-value { font-size: 24px; }
+      .metric-total .metric-value { font-size: 29px; }
+      .period-label { min-width: 135px; font-size: 9.5px; }
+      .history-plot { height: 180px; }
+      .history-panel .panel-heading { padding-top: 12px; padding-bottom: 8px; gap: 6px; }
+      .history-panel .chart-legend { width: 100%; }
+      .donut { width: 106px; height: 106px; }
+      .donut-center { width: 77px; height: 77px; }
+      .donut-number { font-size: 17px; }
+      .chart-legend { gap: 9px; }
+    }
+    @media (max-width: 960px) {
+      .workspace { grid-template-columns: 69px 175px minmax(0, 1fr); }
+      .rail-item { font-size: 8px; }
+      .main-scroll { padding: 17px 14px; }
+      .page-heading { align-items: start; margin-bottom: 15px; }
+      h2 { font-size: 21px; }
+      .heading-sub { max-width: 320px; font-size: 10px; }
+      .export-label { display: none; }
+      .heading-actions .button { padding: 7px; }
+      .metric { padding: 13px 10px; }
+      .metric-value { font-size: 21px; }
+      .metric-total .metric-value { font-size: 25px; }
+      .metric-value small { font-size: 9px; }
+      .metric-label { font-size: 9px; }
+      .period-nav { order: 3; margin-left: 0; width: 100%; }
+      .period-label { text-align: left; }
+      .scope-comparison { margin-left: 0; width: 100%; }
+      .history-plot { height: 205px; }
+      .overview { grid-template-columns: 1fr; }
+      .mix-content { display: grid; grid-template-columns: 115px minmax(0, 1fr); gap: 14px; align-items: center; }
+      .donut-wrap { padding-bottom: 0; }
+      .mix-legend { grid-template-columns: 1fr; }
+      .table-row { grid-template-columns: minmax(110px, 1.6fr) repeat(3, minmax(47px, .8fr)) 48px 54px; gap: 5px; padding-left: 10px; padding-right: 10px; }
+      .table-number, .rank-share, .delta { font-size: 9px; }
+      .rank-app-exe { font-size: 7.5px; }
+      .rank-app .app-icon { display: none; }
+      .table-header button, .table-header > span { font-size: 8px; }
+    }
+    @media (max-width: 760px) {
+      .workspace { grid-template-columns: 60px minmax(0, 1fr); margin: 0 7px 7px; }
+      .app-sidebar { display: none; }
+      .rail { padding-left: 3px; padding-right: 3px; }
+      .rail-item { font-size: 7.5px; }
+      .rail-item.active::before { left: -3px; }
+      .topbar { padding: 15px 14px 13px; }
+      h1 { font-size: 20px; }
+      .top-divider, .top-subtitle, .demo { display: none; }
+      .mobile-app { display: block; }
+      .controls { gap: 7px; }
+      .segmented button { padding-left: 8px; padding-right: 8px; }
+      .select-label > span { display: none; }
+      .period-nav { width: auto; }
+      .period-label { min-width: 137px; font-size: 10px; }
+      .status-extra { display: none; }
+    }
+    @media (max-width: 550px) {
+      .main-scroll { padding: 15px 11px; }
+      h2 { font-size: 19px; }
+      .summary { grid-template-columns: 1fr 1fr; }
+      .metric-total { grid-column: 1 / -1; padding-bottom: 12px; }
+      .metric-total .metric-value { font-size: 31px; }
+      .metric-total .metric-sub { margin-top: 5px; }
+      .metric:nth-child(2), .metric:nth-child(3) { border-top: 1px solid var(--line); padding-top: 11px; padding-bottom: 12px; }
+      .metric:nth-child(2)::before { display: none; }
+      .metric:nth-child(3)::before { top: 11px; bottom: 12px; }
+      .metric-label { margin-bottom: 6px; }
+      .metric-sub { font-size: 8px; }
+      .source-control { flex-wrap: wrap; }
+      .period-nav { width: 100%; }
+      .source-control .segmented button { font-size: 9px; padding-left: 7px; padding-right: 7px; }
+      .report-scope { gap: 7px; }
+      .panel-heading { padding: 12px; }
+      .chart-legend { gap: 8px; font-size: 8px; }
+      .history-plot { margin-left: 4px; margin-right: 10px; }
+      .bar-slot { gap: 2px; padding-left: 12%; padding-right: 12%; }
+      .bucket-label { font-size: 8px; }
+      .mix-content { grid-template-columns: 83px minmax(0, 1fr); gap: 12px; padding-left: 12px; padding-right: 12px; }
+      .donut { width: 81px; height: 81px; }
+      .donut-center { width: 59px; height: 59px; }
+      .donut-number { font-size: 14px; }
+      .donut-label { font-size: 7px; }
+      .mix-row, .mix-row .share { font-size: 9px; }
+      .insight { align-items: start; flex-wrap: wrap; gap: 8px; padding: 10px; }
+      .insight-copy { min-width: 150px; font-size: 9.5px; }
+      .insight .text-button { margin-left: 25px; font-size: 9px; }
+      .breakdown-heading { flex-wrap: wrap; gap: 4px; }
+      .table-row { grid-template-columns: minmax(100px, 1fr) 62px 57px; gap: 9px; }
+      .column-down, .column-up, .column-delta { display: none; }
+      .rank-app-name { font-size: 10px; }
+      .rank-app-exe { font-size: 8px; }
+      .table-number, .rank-share { font-size: 10px; }
+      .table-header button, .table-header > span { font-size: 8.5px; }
+      .rank-context { padding-left: 11px; padding-right: 11px; }
+      .rank-context span { display: none; }
+    }
+    @media (prefers-reduced-motion: no-preference) { .bar-current, .bar-previous { transition: height .18s ease; } }
+  </style>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true"><defs>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="pie" viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11H10ZM14 2v8h8a9 9 0 0 0-8-8Z"/></symbol>
+    <symbol id="bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 16v5h16v-5"/></symbol>
+    <symbol id="arrow-down" viewBox="0 0 24 24"><path d="M12 3v17m-6-6 6 6 6-6"/></symbol>
+    <symbol id="arrow-up" viewBox="0 0 24 24"><path d="M12 21V4m-6 6 6-6 6 6"/></symbol>
+    <symbol id="spark" viewBox="0 0 24 24"><path d="m12 3 2.3 6.7L21 12l-6.7 2.3L12 21l-2.3-6.7L3 12l6.7-2.3Z"/></symbol>
+  </defs></svg>
+
+  <header class="topbar"><h1>Трафик</h1><span class="top-divider"></span><span class="top-subtitle">Сетевой мониторинг</span><div class="top-actions"><span class="demo">HTML-макет · демоданные</span><button class="button" id="theme-toggle"><svg class="icon"><use href="#sun"/></svg><span>Светлая</span></button></div></header>
+  <div class="workspace">
+    <nav class="rail" aria-label="Разделы трафика">
+      <a class="rail-item" href="sentor-connections-unified-concept.html"><svg class="icon"><use href="#globe"/></svg>Соединения</a>
+      <a class="rail-item" href="sentor-traffic-graphs-concept.html"><svg class="icon"><use href="#activity"/></svg>График</a>
+      <span class="rail-item active" aria-current="page"><svg class="icon"><use href="#pie"/></svg>Использование</span>
+      <span class="rail-item"><svg class="icon"><use href="#bell"/></svg>Оповещения</span>
+      <span class="rail-bottom">SENTOR</span>
+    </nav>
+    <aside class="app-sidebar" aria-label="Фильтр по приложению">
+      <div class="app-search-wrap"><svg class="icon"><use href="#search"/></svg><input class="app-search" id="app-search" placeholder="Найти приложение…" aria-label="Поиск приложения"></div>
+      <div class="sidebar-caption" id="sidebar-caption"></div>
+      <div class="app-list" id="app-list"></div>
+      <div class="sidebar-note"><b>Весь расход — в одном месте</b><br>Выбери день или приложение, чтобы увидеть объём данных, его долю и назначения.</div>
+    </aside>
+    <main class="main">
+      <div class="main-scroll" id="main-scroll">
+        <div class="page-heading"><div><h2>Использование</h2><div class="heading-sub">Когда, сколько и на что потрачен трафик</div></div><div class="heading-actions"><button class="button" id="export" aria-label="Экспорт текущего отчёта в CSV"><svg class="icon"><use href="#download"/></svg><span class="export-label">Экспорт CSV</span></button></div></div>
+        <div class="controls">
+          <div class="segmented" aria-label="Период отчёта"><button data-period="1" aria-pressed="false">День</button><button data-period="7" aria-pressed="true">7 дней</button><button data-period="30" aria-pressed="false">30 дней</button></div>
+          <label class="select-label"><span>Считать</span><select id="measure" aria-label="Показатель расхода"><option value="total">Весь трафик</option><option value="down">Получено ↓</option><option value="up">Отправлено ↑</option></select></label>
+          <select class="mobile-app" id="mobile-app" aria-label="Выбрать приложение"></select>
+          <div class="period-nav"><button class="button" id="previous-period" aria-label="Предыдущий период"><svg class="icon"><use href="#left"/></svg></button><span class="period-label" id="period-label"></span><button class="button" id="next-period" aria-label="Следующий период" disabled><svg class="icon"><use href="#chevron"/></svg></button></div>
+        </div>
+        <div class="report-scope source-control"><div class="segmented" aria-label="Источник трафика"><button data-source="all" aria-pressed="true">Вся система</button><button data-source="vpn" aria-pressed="false">Через VPN</button><button data-source="direct" aria-pressed="false">Напрямую</button></div><span class="sr-only" id="scope-label"></span><span class="chip" id="app-chip" hidden><span id="app-chip-name"></span><button id="clear-app" aria-label="Убрать фильтр приложения"><svg class="icon"><use href="#close"/></svg></button></span><span class="chip" id="time-chip" hidden><span id="time-chip-name"></span><button id="clear-time" aria-label="Вернуть весь период"><svg class="icon"><use href="#close"/></svg></button></span><span class="scope-comparison" id="comparison-label"></span></div>
+
+        <div class="summary" aria-live="polite">
+          <div class="metric metric-total"><div class="metric-label">Всего передано</div><div class="metric-value" id="total-value"></div><div class="metric-sub" id="total-comparison"></div></div>
+          <div class="metric"><div class="metric-label"><svg class="icon down"><use href="#arrow-down"/></svg>Получено</div><div class="metric-value down" id="down-value"></div><div class="metric-sub" id="down-comparison"></div></div>
+          <div class="metric"><div class="metric-label"><svg class="icon up"><use href="#arrow-up"/></svg>Отправлено</div><div class="metric-value up" id="up-value"></div><div class="metric-sub" id="up-comparison"></div></div>
+          <div class="metric"><button class="metric-leader" id="show-leader"><span class="metric-label" id="leader-label">Основной расход</span><span class="leader-name" id="leader-name"></span><span class="leader-share"><span id="leader-share"></span><small id="leader-share-label">от всего трафика</small></span><span class="metric-sub" id="leader-amount" style="display:block"></span></button></div>
+        </div>
+
+        <div class="overview">
+          <section class="panel history-panel" aria-label="История объёма трафика">
+            <div class="panel-heading"><div><h3 id="history-title">Расход по дням</h3><div class="panel-sub" id="history-subtitle"></div></div><div class="chart-legend"><span id="down-legend"><i class="legend-box down"></i>Получено</span><span id="up-legend"><i class="legend-box up"></i>Отправлено</span><span><i class="legend-box"></i>Прошлый период</span></div></div>
+            <div class="history-plot" id="history-plot"><span class="plot-unit" id="plot-unit">ГБ</span><div class="y-axis" id="y-axis" aria-hidden="true"></div><div class="plot-grid" id="plot-grid" aria-hidden="true"></div><div class="history-bars" id="history-bars" aria-label="Выберите день для разбора"></div><div class="history-tooltip" id="history-tooltip" hidden></div></div>
+            <div class="chart-foot"><span id="history-help">Клик по столбцу — разбор дня</span><button class="text-button" id="clear-history" hidden>Вернуть весь период</button><span id="history-total"></span></div>
+          </section>
+          <section class="panel mix-panel" aria-label="Распределение расхода"><div class="panel-heading"><div><h3 id="mix-title">Доли приложений</h3><div class="panel-sub" id="mix-subtitle"></div></div></div><div class="mix-content"><div class="donut-wrap"><div class="donut" id="donut" role="img"><div class="donut-center"><span class="donut-number" id="donut-number"></span><span class="donut-label" id="donut-label"></span></div></div></div><div class="mix-legend" id="mix-legend"></div></div></section>
+        </div>
+
+        <div class="insight"><svg class="icon"><use href="#spark"/></svg><div class="insight-copy" id="insight-copy"></div><button class="text-button" id="show-busiest">Разобрать день →</button></div>
+        <div class="breakdown-heading"><h3 id="breakdown-title">Расход в деталях</h3><span id="breakdown-subtitle"></span></div>
+        <div class="detail-grid">
+          <section class="panel rank-panel" aria-label="Расход приложений"><div class="rank-context"><h4 id="rank-title">Приложения</h4><span id="rank-count"></span></div><div class="table-row table-header"><span>Приложение</span><button class="column-down" data-sort="down">Получено</button><button class="column-up" data-sort="up">Отправлено</button><button data-sort="total" class="active">Всего ↓</button><span id="share-column">Доля системы</span><button class="column-delta" data-sort="change">Изменение</button></div><div id="ranking"></div><div class="table-note"><span id="ranking-note"></span><button class="text-button" id="restore-apps" hidden>Все приложения →</button></div></section>
+          <section class="panel destinations-panel" aria-label="Назначения трафика"><div class="panel-heading"><div><h3>На что потрачен трафик</h3><div class="panel-sub" id="destinations-subtitle"></div></div></div><div class="destinations" id="destinations"></div><div class="panel-note" id="destinations-note"></div><div class="destination-detail" id="destination-detail" hidden></div></section>
+        </div>
+        <div class="sr-only" id="announcement" role="status" aria-live="polite"></div>
+      </div>
+      <footer class="statusbar"><span>Демоданные · завершённые дни до 12 декабря 2026</span><span class="status-extra">Система = VPN + напрямую</span><a href="sentor-traffic-graphs-concept.html">График скорости ↗</a></footer>
+    </main>
+  </div>
+
+  <script>
+    'use strict';
+    // Самостоятельный HTML-макет: данные и связи назначений демонстрационные.
+    // Объёмы хранятся в МБ (1000 МБ = 1 ГБ); сетевых запросов и доступа к Sentor нет.
+    const $ = id => document.getElementById(id);
+    const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const icon = name => `<svg class="icon" aria-hidden="true"><use href="#${name}"/></svg>`;
+    const number = (value, digits = 1) => value.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    const apps = [
+      { id: 'steam', name: 'steam.exe', title: 'Steam', letter: 'S', color: 'var(--steam)', vpn: .75, hosts: [['cdn.cloudflare.steamstatic.com', .92], ['store.steampowered.com', .08]] },
+      { id: 'edge', name: 'msedge.exe', title: 'Microsoft Edge', letter: 'e', color: 'var(--edge)', vpn: .88, hosts: [['rr3.googlevideo.com', .87], ['i.ytimg.com', .13]] },
+      { id: 'code', name: 'ZCode.exe', title: 'ZCode', letter: 'Z', color: 'var(--code)', vpn: .95, hosts: [['zcode.z.ai', .74], ['api.github.com', .26]] },
+      { id: 'ayu', name: 'AyuGram.exe', title: 'AyuGram', letter: 'A', color: 'var(--ayu)', vpn: .97, hosts: [['Telegram DC 2', .68], ['Telegram CDN', .32]] },
+      { id: 'system', name: 'svchost.exe', title: 'Службы Windows', letter: 'W', color: 'var(--system)', vpn: .09, hosts: [['download.windowsupdate.com', .94], ['www.msftconnecttest.com', .06]] },
+      { id: 'opencode', name: 'opencode-cli.exe', title: 'OpenCode', letter: 'O', color: 'var(--opencode)', vpn: .93, hosts: [['api.github.com', .71], ['registry.npmjs.org', .29]] }
+    ];
+    const appById = id => apps.find(app => app.id === id);
+    const dayMs = 86400000, dayCount = 180, archiveEnd = Date.UTC(2026, 11, 13);
+    const gaussian = (value, center, width, height) => Math.exp(-.5 * ((value - center) / width) ** 2) * height;
+    const history = Array.from({ length: dayCount }, (_, dayIndex) => {
+      const day = dayIndex - dayCount + 1;
+      const wave = (phase, amount) => amount * (1 + Math.sin(day * .73 + phase)) / 2;
+      const steam = 240 + wave(1, 800) + gaussian(day, -2, .55, 14200) + gaussian(day, -5, .7, 4500) + gaussian(day, -17, 1, 10500) + Math.max(0, Math.sin((day + 2) * .31)) ** 12 * 4800;
+      const dailyDown = [steam, 1180 + wave(2, 680), 260 + wave(4, 290), 410 + wave(3, 420), 80 + gaussian(day, -4, .6, 1650) + wave(5, 170), 180 + wave(6, 290)];
+      const dailyUp = [steam * .028 + 55, dailyDown[1] * .13 + 85, dailyDown[2] * 1.03 + 170, dailyDown[3] * .31 + 40, dailyDown[4] * .035 + 15, dailyDown[5] * 1.15 + 100];
+      const weights = apps.map((app, i) => Array.from({ length: 24 }, (_, hour) => .06 + gaussian(hour, [18, 20, 15, 21, 12, 17][i], [2, 3, 3.5, 4, 2.5, 3][i], 1) + gaussian(hour, 10 + i * .5, 2, .22)));
+      const totals = weights.map(values => values.reduce((sum, value) => sum + value, 0));
+      return {
+        date: archiveEnd - (dayCount - dayIndex) * dayMs,
+        hours: Array.from({ length: 24 }, (_, hour) => apps.map((app, i) => {
+          const down = dailyDown[i] * weights[i][hour] / totals[i];
+          const up = dailyUp[i] * weights[i][hour] / totals[i];
+          const vpnFraction = Math.max(0, Math.min(1, app.vpn + .025 * Math.sin(day + hour * .3 + i)));
+          return { down, up, vpnDown: down * vpnFraction, vpnUp: up * vpnFraction };
+        }))
+      };
+    });
+    const dateLabel = (timestamp, month = 'short') => new Date(timestamp).toLocaleDateString('ru-RU', { timeZone: 'UTC', day: 'numeric', month }).replace(/\.$/, '');
+    const dateRangeLabel = (start, end) => start === end ? dateLabel(history[start].date, 'long') : `${dateLabel(history[start].date)} — ${dateLabel(history[end].date)}`;
+    const sourceNames = { all: 'Вся система', vpn: 'Через VPN', direct: 'Напрямую' };
+    const measureNames = { total: 'Весь трафик', down: 'Получено', up: 'Отправлено' };
+    let period = 7, periodOffset = 0, source = 'all', measure = 'total', activeApp = 'all';
+    let selectedBucket = null, hoverBucket = null, selectedDestination = null, sort = 'total', sortDescending = true;
+    let chartBuckets = [], report = null;
+
+    function volumeParts(value) {
+      if (value >= 1000000) return [number(value / 1000000, 2), 'ТБ'];
+      if (value >= 1000) return [number(value / 1000, 2), 'ГБ'];
+      if (value >= 1) return [number(value, 1), 'МБ'];
+      if (value > 0 && value < .001) return ['< 1', 'КБ'];
+      return [number(value * 1000, 0), 'КБ'];
+    }
+    const formatVolume = value => volumeParts(value).join(' ');
+    const volumeHtml = value => { const parts = volumeParts(value); return `${parts[0]}<small>${parts[1]}</small>`; };
+    const amount = (stat, mode = measure) => mode === 'total' ? stat.down + stat.up : stat[mode];
+    const totalStats = stats => stats.reduce((sum, stat) => ({ down: sum.down + stat.down, up: sum.up + stat.up }), { down: 0, up: 0 });
+    const scopedStat = stats => activeApp === 'all' ? totalStats(stats) : stats[apps.findIndex(app => app.id === activeApp)];
+    const percent = (value, total) => `${number(total > 0 ? value / total * 100 : 0, 1)}%`;
+    function comparison(current, previous) {
+      if (previous <= .000001) return { text: current > .000001 ? 'Новое' : '0,0%', className: '', value: current > .000001 ? Infinity : 0 };
+      const value = (current - previous) / previous * 100;
+      return { text: `${value > .05 ? '+' : value < -.05 ? '−' : ''}${number(Math.abs(value), 1)}%`, className: value > .05 ? 'more' : value < -.05 ? 'less' : '', value };
+    }
+    function deltaHtml(current, previous) { const delta = comparison(current, previous); return `<span class="delta ${delta.className}">${delta.text}</span>`; }
+    function periodBounds() {
+      const end = dayCount - 1 - periodOffset * period;
+      return { start: end - period + 1, end, hour: null };
+    }
+    function selectedBounds() {
+      const bounds = periodBounds();
+      if (selectedBucket === null) return bounds;
+      if (period === 1) return { ...bounds, hour: selectedBucket };
+      return { start: bounds.start + selectedBucket, end: bounds.start + selectedBucket, hour: null };
+    }
+    const previousBounds = bounds => ({ start: bounds.start - period, end: bounds.end - period, hour: bounds.hour });
+    function aggregate(bounds, trafficSource = source) {
+      const totals = apps.map(() => ({ down: 0, up: 0 }));
+      for (let day = bounds.start; day <= bounds.end; day++) {
+        const hours = bounds.hour === null ? history[day].hours : [history[day].hours[bounds.hour]];
+        for (const rates of hours) rates.forEach((rate, i) => {
+          totals[i].down += trafficSource === 'all' ? rate.down : trafficSource === 'vpn' ? rate.vpnDown : rate.down - rate.vpnDown;
+          totals[i].up += trafficSource === 'all' ? rate.up : trafficSource === 'vpn' ? rate.vpnUp : rate.up - rate.vpnUp;
+        });
+      }
+      return totals;
+    }
+    function boundsLabel(bounds) {
+      const label = dateRangeLabel(bounds.start, bounds.end);
+      return bounds.hour === null ? label : `${label} · ${String(bounds.hour).padStart(2, '0')}:00–${String(bounds.hour + 1).padStart(2, '0')}:00`;
+    }
+    function makeReport() {
+      const bounds = selectedBounds(), previous = previousBounds(bounds);
+      const currentStats = aggregate(bounds), previousStats = aggregate(previous);
+      return { bounds, previous, stats: currentStats, previousStats, total: scopedStat(currentStats), previousTotal: scopedStat(previousStats), system: totalStats(currentStats) };
+    }
+    function buildBuckets() {
+      const bounds = periodBounds(), count = period === 1 ? 24 : period;
+      chartBuckets = Array.from({ length: count }, (_, i) => {
+        const bucketBounds = period === 1 ? { ...bounds, hour: i } : { start: bounds.start + i, end: bounds.start + i, hour: null };
+        const stats = aggregate(bucketBounds), previousStats = aggregate(previousBounds(bucketBounds));
+        return { index: i, bounds: bucketBounds, stats, previousStats, total: scopedStat(stats), previousTotal: scopedStat(previousStats) };
+      });
+    }
+    function destinationsFor(stats) {
+      const destinations = new Map();
+      apps.forEach((app, i) => {
+        if (activeApp !== 'all' && app.id !== activeApp) return;
+        app.hosts.forEach(([host, share]) => {
+          if (!destinations.has(host)) destinations.set(host, { host, down: 0, up: 0, apps: [], color: app.color });
+          const destination = destinations.get(host), values = { down: stats[i].down * share, up: stats[i].up * share };
+          destination.down += values.down; destination.up += values.up;
+          destination.apps.push({ app, ...values });
+        });
+      });
+      return [...destinations.values()].sort((a, b) => amount(b) - amount(a));
+    }
+    function renderControls() {
+      document.querySelectorAll('[data-period]').forEach(button => button.setAttribute('aria-pressed', Number(button.dataset.period) === period));
+      document.querySelectorAll('[data-source]').forEach(button => button.setAttribute('aria-pressed', button.dataset.source === source));
+      const bounds = periodBounds();
+      $('period-label').textContent = dateRangeLabel(bounds.start, bounds.end) + ' 2026';
+      $('previous-period').disabled = bounds.start - period * 2 < 0;
+      $('next-period').disabled = periodOffset === 0;
+      $('measure').value = measure; $('mobile-app').value = activeApp;
+      $('scope-label').textContent = sourceNames[source];
+      $('comparison-label').textContent = `Сравнение: ${boundsLabel(report.previous)}`;
+      $('app-chip').hidden = activeApp === 'all';
+      $('app-chip-name').textContent = activeApp === 'all' ? '' : appById(activeApp).name;
+      $('time-chip').hidden = selectedBucket === null;
+      $('time-chip-name').textContent = boundsLabel(report.bounds);
+    }
+    function renderSidebar() {
+      const query = $('app-search').value.trim().toLocaleLowerCase('ru-RU');
+      const all = [{ id: 'all', name: 'Все приложения', title: 'Вся система', color: 'var(--accent)', letter: icon('grid'), stat: report.system }, ...apps.map((app, i) => ({ ...app, stat: report.stats[i] })).sort((a, b) => amount(b.stat) - amount(a.stat))];
+      $('app-list').innerHTML = all.filter(app => `${app.name} ${app.title}`.toLocaleLowerCase('ru-RU').includes(query)).map(app => `<button class="app-row ${activeApp === app.id ? 'active' : ''}" data-app="${app.id}" aria-pressed="${activeApp === app.id}" style="--app-color:${app.color}"><span class="app-icon" aria-hidden="true">${app.letter}</span><span class="app-copy"><span class="app-name">${app.name}</span><span class="app-meta">${formatVolume(amount(app.stat))}${app.id === 'all' ? '' : ` · ${percent(amount(app.stat), amount(report.system))}`}</span></span></button>`).join('') || '<div class="empty">Приложение не найдено</div>';
+      $('sidebar-caption').textContent = `${measureNames[measure]} · ${selectedBucket === null ? 'за период' : period === 1 ? 'за час' : 'за день'}`;
+    }
+    function renderSummary() {
+      const current = report.total, previous = report.previousTotal;
+      $('total-value').innerHTML = volumeHtml(amount(current, 'total'));
+      $('down-value').innerHTML = volumeHtml(current.down); $('up-value').innerHTML = volumeHtml(current.up);
+      $('total-comparison').innerHTML = `${deltaHtml(amount(current, 'total'), amount(previous, 'total'))} <span>к прошлому периоду</span>`;
+      $('down-comparison').innerHTML = `${deltaHtml(current.down, previous.down)} <span>· было ${formatVolume(previous.down)}</span>`;
+      $('up-comparison').innerHTML = `${deltaHtml(current.up, previous.up)} <span>· было ${formatVolume(previous.up)}</span>`;
+      const leaderIndex = activeApp === 'all' ? report.stats.reduce((best, stat, i, values) => amount(stat) > amount(values[best]) ? i : best, 0) : apps.findIndex(app => app.id === activeApp);
+      $('leader-label').textContent = activeApp === 'all' ? 'Основной расход' : 'Доля приложения';
+      $('leader-name').textContent = apps[leaderIndex].title;
+      $('leader-share').textContent = percent(amount(report.stats[leaderIndex]), amount(report.system));
+      $('leader-share-label').textContent = source === 'all' ? 'от системы' : source === 'vpn' ? 'от VPN' : 'напрямую';
+      $('leader-amount').textContent = `${formatVolume(amount(report.stats[leaderIndex]))} · ${measureNames[measure].toLowerCase()}`;
+      $('show-leader').dataset.app = apps[leaderIndex].id;
+    }
+    function chartMaximum(value) {
+      const step = Math.max(value, .001) * 1.12 / 4;
+      const base = 10 ** Math.floor(Math.log10(step));
+      return [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(factor => factor * base >= step) * base * 4;
+    }
+    function renderHistory() {
+      const maximum = chartMaximum(Math.max(...chartBuckets.flatMap(bucket => [amount(bucket.total), amount(bucket.previousTotal)])));
+      const axisDivisor = maximum >= 1000 ? 1000 : maximum >= 1 ? 1 : .001;
+      const axisUnit = maximum >= 1000 ? 'ГБ' : maximum >= 1 ? 'МБ' : 'КБ';
+      const axisMaximum = maximum / axisDivisor;
+      $('plot-unit').textContent = axisUnit;
+      $('y-axis').innerHTML = Array.from({ length: 5 }, (_, i) => `<span class="y-tick" style="bottom:${i * 25}%">${number(axisMaximum * i / 4, axisMaximum < 5 ? 1 : 0)}</span>`).join('');
+      $('plot-grid').innerHTML = Array.from({ length: 5 }, (_, i) => `<i class="grid-line" style="bottom:${i * 25}%"></i>`).join('');
+      $('history-bars').style.gridTemplateColumns = `repeat(${chartBuckets.length}, minmax(0, 1fr))`;
+      $('history-bars').classList.toggle('dense', chartBuckets.length > 10);
+      $('history-bars').innerHTML = chartBuckets.map(bucket => {
+        const value = amount(bucket.total), previous = amount(bucket.previousTotal);
+        const shareDown = value > 0 && measure !== 'up' ? bucket.total.down / value * 100 : 0;
+        const label = period === 1 ? (bucket.index % 4 === 0 ? `${String(bucket.index).padStart(2, '0')}:00` : '') : period === 7 ? dateLabel(history[bucket.bounds.start].date) : (bucket.index % 5 === 0 || bucket.index === chartBuckets.length - 1 ? String(new Date(history[bucket.bounds.start].date).getUTCDate()) : '');
+        const ariaLabel = `${boundsLabel(bucket.bounds)}: ${measureNames[measure].toLowerCase()} ${formatVolume(value)}, прошлый период ${formatVolume(previous)}. Выбрать для разбора`;
+        return `<button class="bucket" data-bucket="${bucket.index}" aria-pressed="${selectedBucket === bucket.index}" aria-label="${escapeHtml(ariaLabel)}"><span class="bar-slot" aria-hidden="true"><i class="bar-previous" style="height:${previous / maximum * 100}%"></i><span class="bar-current" style="height:${value / maximum * 100}%"><i class="bar-down" style="height:${measure === 'down' ? 100 : shareDown}%"></i><i class="bar-up" style="height:${measure === 'up' ? 100 : 100 - shareDown}%"></i></span></span><span class="bucket-label" aria-hidden="true">${label}</span></button>`;
+      }).join('');
+      $('history-title').textContent = period === 1 ? 'Расход по часам' : 'Расход по дням';
+      $('history-subtitle').textContent = `${activeApp === 'all' ? 'Все приложения' : appById(activeApp).name} · ${sourceNames[source].toLowerCase()}`;
+      $('down-legend').hidden = measure === 'up'; $('up-legend').hidden = measure === 'down';
+      $('history-help').textContent = period === 1 ? 'Клик по столбцу — разбор часа' : 'Клик по столбцу — разбор дня';
+      $('clear-history').hidden = selectedBucket === null;
+      const sum = chartBuckets.reduce((value, bucket) => value + amount(bucket.total), 0);
+      $('history-total').textContent = `${measureNames[measure]}: ${formatVolume(sum)}`;
+      $('history-bars').setAttribute('aria-label', period === 1 ? 'Выберите час для разбора' : 'Выберите день для разбора');
+      hideTooltip();
+    }
+    function showTooltip(index) {
+      const bucket = chartBuckets[index];
+      if (!bucket) return;
+      hoverBucket = index;
+      const current = amount(bucket.total), previous = amount(bucket.previousTotal);
+      const rows = activeApp === 'all' ? apps.map((app, i) => ({ name: app.name, color: app.color, value: amount(bucket.stats[i]) })) : destinationsFor(bucket.stats).map(destination => ({ name: destination.host, color: destination.color, value: amount(destination) }));
+      rows.sort((a, b) => b.value - a.value);
+      const rowHtml = row => `<div class="tooltip-app" style="--app-color:${row.color}"><span class="tooltip-app-name"><i class="dot"></i><span class="name">${escapeHtml(row.name)}</span></span><span class="tooltip-number">${formatVolume(row.value)}</span><span class="tooltip-number tooltip-share">${percent(row.value, current)}</span></div>`;
+      const remaining = rows.slice(5).reduce((sum, row) => sum + row.value, 0);
+      const tooltip = $('history-tooltip');
+      tooltip.innerHTML = `<div class="tooltip-heading"><span>${boundsLabel(bucket.bounds)}</span><span>${measureNames[measure]}</span></div><div class="tooltip-total">${formatVolume(current)} ${deltaHtml(current, previous)}</div><div class="tooltip-previous">Было ${formatVolume(previous)} · ${boundsLabel(previousBounds(bucket.bounds))}</div><div class="tooltip-title">${activeApp === 'all' ? 'Топ-5 приложений' : 'Назначения приложения'} · доля расхода</div><div class="tooltip-list">${rows.slice(0, 5).map(rowHtml).join('')}${rows.length > 5 ? rowHtml({ name: 'Остальные', color: 'var(--subtle)', value: remaining }) : ''}</div>`;
+      tooltip.hidden = false;
+      const bounds = $('history-plot').getBoundingClientRect();
+      const bar = $('history-bars').querySelector(`[data-bucket="${index}"]`).getBoundingClientRect();
+      const x = bar.left - bounds.left + bar.width / 2, width = tooltip.offsetWidth;
+      const desiredLeft = x > bounds.width / 2 ? x - width - 10 : x + 10;
+      tooltip.style.left = `${Math.max(5, Math.min(bounds.width - width - 5, desiredLeft))}px`;
+      tooltip.style.top = '5px';
+    }
+    function hideTooltip() { $('history-tooltip').hidden = true; hoverBucket = null; }
+    function renderMix() {
+      const values = activeApp === 'all' ? apps.map((app, i) => ({ name: app.title, color: app.color, value: amount(report.stats[i]), app: app.id })) : destinationsFor(report.stats).map((destination, i) => ({ name: destination.host, color: i === 0 ? appById(activeApp).color : 'var(--up)', value: amount(destination), host: destination.host }));
+      values.sort((a, b) => b.value - a.value);
+      const sum = values.reduce((value, item) => value + item.value, 0);
+      let cursor = 0;
+      const stops = values.map(item => { const start = cursor; cursor += sum > 0 ? item.value / sum * 100 : 0; return `${item.color} ${start}% ${cursor}%`; });
+      $('donut').style.background = sum > 0 ? `conic-gradient(from -90deg, ${stops.join(', ')})` : 'var(--line)';
+      $('donut').setAttribute('aria-label', `${measureNames[measure]}: ${formatVolume(sum)}. ${values.map(item => `${item.name}: ${percent(item.value, sum)}`).join('; ')}`);
+      const parts = volumeParts(sum);
+      $('donut-number').textContent = parts[0]; $('donut-label').textContent = `${parts[1]} · ${measure === 'total' ? 'всего' : measureNames[measure].toLowerCase()}`;
+      $('mix-title').textContent = activeApp === 'all' ? 'Доли приложений' : 'Доли назначений';
+      $('mix-subtitle').textContent = `${measureNames[measure]} · ${selectedBucket === null ? 'за период' : period === 1 ? 'за час' : 'за день'}`;
+      $('mix-legend').innerHTML = values.slice(0, 3).map(item => `<button class="mix-row" ${item.app ? `data-app="${item.app}"` : `data-host="${escapeHtml(item.host)}"`} style="--app-color:${item.color}" title="${escapeHtml(item.name)} · ${formatVolume(item.value)}"><i class="dot"></i><span class="name">${escapeHtml(item.name)}</span><span class="share">${percent(item.value, sum)}</span></button>`).join('') + (values.length > 3 ? `<div class="mix-row other" style="--app-color:var(--subtle)"><i class="dot"></i><span class="name">Остальные</span><span class="share">${percent(values.slice(3).reduce((value, item) => value + item.value, 0), sum)}</span></div>` : '');
+    }
+    function busiestBucket() { return chartBuckets.reduce((best, bucket) => amount(bucket.total) > amount(best.total) ? bucket : best, chartBuckets[0]); }
+    function renderInsight() {
+      const busiest = busiestBucket();
+      const leaderIndex = activeApp === 'all' ? busiest.stats.reduce((best, stat, i, values) => amount(stat) > amount(values[best]) ? i : best, 0) : apps.findIndex(app => app.id === activeApp);
+      const value = amount(busiest.total), leader = apps[leaderIndex];
+      $('insight-copy').innerHTML = `Больше всего ${measure === 'down' ? 'получено' : measure === 'up' ? 'отправлено' : 'передано'} <b>${boundsLabel(busiest.bounds)}</b> — <b>${formatVolume(value)}</b>. ${activeApp === 'all' ? `<b>${leader.title}</b> — ${percent(amount(busiest.stats[leaderIndex]), value)} расхода в это время.` : `Это ${percent(value, chartBuckets.reduce((sum, bucket) => sum + amount(bucket.total), 0))} расхода приложения за период.`}`;
+      $('show-busiest').textContent = period === 1 ? 'Разобрать час →' : 'Разобрать день →';
+    }
+    function renderRanking() {
+      const rows = apps.map((app, i) => ({ app, current: report.stats[i], previous: report.previousStats[i] })).filter(row => activeApp === 'all' || row.app.id === activeApp);
+      rows.sort((a, b) => {
+        const av = sort === 'change' ? comparison(amount(a.current), amount(a.previous)).value : amount(a.current, sort);
+        const bv = sort === 'change' ? comparison(amount(b.current), amount(b.previous)).value : amount(b.current, sort);
+        return av === bv ? 0 : sortDescending ? bv - av : av - bv;
+      });
+      $('rank-title').textContent = activeApp === 'all' ? 'Приложения' : appById(activeApp).title;
+      $('share-column').textContent = source === 'all' ? 'Доля системы' : source === 'vpn' ? 'Доля VPN' : 'Доля прямого';
+      $('rank-count').textContent = activeApp === 'all' ? `${rows.length} приложений · клик — подробности` : 'Расход выбранного приложения';
+      $('ranking').innerHTML = rows.map(row => `<button class="table-row rank-row ${activeApp === row.app.id ? 'active' : ''}" data-app="${row.app.id}" aria-pressed="${activeApp === row.app.id}" aria-label="${row.app.title}, получено ${formatVolume(row.current.down)}, отправлено ${formatVolume(row.current.up)}, доля ${percent(amount(row.current), amount(report.system))}" style="--app-color:${row.app.color}"><span class="rank-app"><span class="app-icon" aria-hidden="true">${row.app.letter}</span><span class="rank-app-copy"><span class="rank-app-name" style="display:block">${row.app.title}</span><span class="rank-app-exe" style="display:block">${row.app.name}</span></span></span><span class="table-number column-down down">${formatVolume(row.current.down)}</span><span class="table-number column-up up">${formatVolume(row.current.up)}</span><span class="table-number">${formatVolume(amount(row.current, 'total'))}</span><span class="rank-share">${percent(amount(row.current), amount(report.system))}<span class="share-track"><i style="width:${amount(report.system) > 0 ? amount(row.current) / amount(report.system) * 100 : 0}%"></i></span></span><span class="table-number column-delta">${deltaHtml(amount(row.current), amount(row.previous))}</span></button>`).join('');
+      const labels = { down: 'Получено', up: 'Отправлено', total: 'Всего', change: 'Изменение' };
+      document.querySelectorAll('[data-sort]').forEach(button => { button.classList.toggle('active', button.dataset.sort === sort); button.textContent = labels[button.dataset.sort] + (button.dataset.sort === sort ? sortDescending ? ' ↓' : ' ↑' : ''); });
+      $('ranking-note').textContent = `Доли и изменение: ${measureNames[measure].toLowerCase()} · ${sourceNames[source].toLowerCase()}`;
+      $('restore-apps').hidden = activeApp === 'all';
+    }
+    function renderDestinations() {
+      const destinations = destinationsFor(report.stats), total = amount(report.total);
+      $('destinations-subtitle').textContent = `${measureNames[measure]} · ${activeApp === 'all' ? 'все приложения' : appById(activeApp).name}`;
+      $('destinations').innerHTML = destinations.slice(0, 5).map(destination => `<button class="destination ${selectedDestination === destination.host ? 'active' : ''}" data-host="${escapeHtml(destination.host)}" aria-label="${escapeHtml(destination.host)}, ${formatVolume(amount(destination))}, ${percent(amount(destination), total)}"><span class="destination-copy"><span class="destination-host">${escapeHtml(destination.host)}</span><span class="destination-meta">${destination.apps.map(item => item.app.title).join(' · ')}</span></span><span class="destination-amount">${formatVolume(amount(destination))}<small>${percent(amount(destination), total)}</small></span>${icon('chevron')}</button>`).join('');
+      const other = destinations.slice(5).reduce((sum, destination) => sum + amount(destination), 0);
+      $('destinations-note').textContent = destinations.length > 5 ? `Первые 5 из ${destinations.length} назначений · остальные ${formatVolume(other)}` : `${destinations.length} назначения · клик — подробности`;
+      const selected = destinations.find(destination => destination.host === selectedDestination);
+      $('destination-detail').hidden = !selected;
+      if (selected) {
+        $('destination-detail').innerHTML = `<div class="destination-detail-top"><strong>${escapeHtml(selected.host)}</strong><button class="close-button" id="close-destination" aria-label="Закрыть назначение">${icon('close')}</button></div><dl class="facts"><dt>Период</dt><dd>${boundsLabel(report.bounds)}</dd><dt>Источник</dt><dd>${sourceNames[source]}</dd><dt>Получено / отправлено</dt><dd>↓ ${formatVolume(selected.down)} · ↑ ${formatVolume(selected.up)}</dd><dt>Доля расхода</dt><dd>${percent(amount(selected), total)}</dd></dl><div class="destination-apps">${selected.apps.sort((a, b) => amount(b) - amount(a)).map(item => `<button class="destination-app" data-app="${item.app.id}"><span>${item.app.name} →</span><span>${formatVolume(amount(item))}</span></button>`).join('')}</div>`;
+      }
+    }
+    function render() {
+      report = makeReport(); buildBuckets();
+      renderControls(); renderSidebar(); renderSummary(); renderHistory(); renderMix(); renderInsight(); renderRanking(); renderDestinations();
+      $('breakdown-title').textContent = selectedBucket === null ? 'Расход в деталях' : period === 1 ? 'Расход за выбранный час' : 'Расход за выбранный день';
+      $('breakdown-subtitle').textContent = boundsLabel(report.bounds);
+    }
+    function selectApp(id) { activeApp = id; selectedDestination = null; render(); }
+    function selectTime(index) { selectedBucket = index; selectedDestination = null; render(); $('announcement').textContent = `Выбрано: ${boundsLabel(report.bounds)}. Всего передано ${formatVolume(amount(report.total, 'total'))}`; }
+    function clearTime() { selectedBucket = null; selectedDestination = null; render(); }
+    function csvText() {
+      const quote = value => `"${String(value).replace(/"/g, '""')}"`;
+      const rows = [
+        ['Демонстрационный отчёт Sentor'], ['Период', boundsLabel(report.bounds)], ['Источник', sourceNames[source]], ['Показатель доли', measureNames[measure]], ['Сравнение', boundsLabel(report.previous)],
+        ['Приложение', 'Получено, МБ', 'Отправлено, МБ', 'Всего, МБ', 'Доля выбранного источника, %', 'Прошлый период по показателю, МБ']
+      ];
+      apps.forEach((app, i) => { if (activeApp === 'all' || activeApp === app.id) rows.push([app.name, number(report.stats[i].down, 3), number(report.stats[i].up, 3), number(amount(report.stats[i], 'total'), 3), number(amount(report.system) > 0 ? amount(report.stats[i]) / amount(report.system) * 100 : 0, 2), number(amount(report.previousStats[i]), 3)]); });
+      return '\uFEFF' + rows.map(row => row.map(quote).join(';')).join('\r\n');
+    }
+    document.querySelectorAll('[data-period]').forEach(button => button.addEventListener('click', () => { period = Number(button.dataset.period); periodOffset = 0; selectedBucket = null; selectedDestination = null; render(); }));
+    document.querySelectorAll('[data-source]').forEach(button => button.addEventListener('click', () => { source = button.dataset.source; selectedDestination = null; render(); }));
+    document.querySelectorAll('[data-sort]').forEach(button => button.addEventListener('click', () => { sortDescending = sort === button.dataset.sort ? !sortDescending : true; sort = button.dataset.sort; renderRanking(); }));
+    $('measure').addEventListener('change', () => { measure = $('measure').value; sort = measure; sortDescending = true; render(); });
+    $('previous-period').addEventListener('click', () => { if ($('previous-period').disabled) return; periodOffset++; selectedBucket = null; selectedDestination = null; render(); });
+    $('next-period').addEventListener('click', () => { if (periodOffset <= 0) return; periodOffset--; selectedBucket = null; selectedDestination = null; render(); });
+    ['app-list', 'ranking', 'mix-legend', 'destination-detail'].forEach(id => $(id).addEventListener('click', event => { const button = event.target.closest('[data-app]'); if (button) selectApp(button.dataset.app); }));
+    $('app-search').addEventListener('input', renderSidebar);
+    $('mobile-app').innerHTML = '<option value="all">Все приложения</option>' + apps.map(app => `<option value="${app.id}">${app.name}</option>`).join('');
+    $('mobile-app').addEventListener('change', () => selectApp($('mobile-app').value));
+    $('clear-app').addEventListener('click', () => selectApp('all'));
+    $('restore-apps').addEventListener('click', () => selectApp('all'));
+    $('show-leader').addEventListener('click', () => selectApp($('show-leader').dataset.app));
+    ['clear-time', 'clear-history'].forEach(id => $(id).addEventListener('click', clearTime));
+    $('history-bars').addEventListener('click', event => { const button = event.target.closest('[data-bucket]'); if (button) selectTime(Number(button.dataset.bucket)); });
+    $('history-bars').addEventListener('pointerover', event => { const button = event.target.closest('[data-bucket]'); if (button) showTooltip(Number(button.dataset.bucket)); });
+    $('history-bars').addEventListener('focusin', event => { const button = event.target.closest('[data-bucket]'); if (button) showTooltip(Number(button.dataset.bucket)); });
+    $('history-bars').addEventListener('pointerleave', hideTooltip);
+    $('history-bars').addEventListener('focusout', event => { if (!$('history-bars').contains(event.relatedTarget)) hideTooltip(); });
+    $('history-bars').addEventListener('keydown', event => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      const button = event.target.closest('[data-bucket]'); if (!button) return;
+      event.preventDefault(); const next = Math.max(0, Math.min(chartBuckets.length - 1, Number(button.dataset.bucket) + (event.key === 'ArrowLeft' ? -1 : 1)));
+      $('history-bars').querySelector(`[data-bucket="${next}"]`).focus({ preventScroll: true });
+    });
+    $('show-busiest').addEventListener('click', () => selectTime(busiestBucket().index));
+    ['destinations', 'mix-legend'].forEach(id => $(id).addEventListener('click', event => { const button = event.target.closest('[data-host]'); if (button) { selectedDestination = button.dataset.host; renderDestinations(); } }));
+    $('destination-detail').addEventListener('click', event => { if (event.target.closest('#close-destination')) { selectedDestination = null; renderDestinations(); } });
+    $('theme-toggle').addEventListener('click', () => { const light = document.documentElement.dataset.theme !== 'light'; document.documentElement.dataset.theme = light ? 'light' : 'dark'; $('theme-toggle').querySelector('span').textContent = light ? 'Тёмная' : 'Светлая'; });
+    $('export').addEventListener('click', () => {
+      const url = URL.createObjectURL(new Blob([csvText()], { type: 'text/csv;charset=utf-8' }));
+      const link = document.createElement('a'); link.href = url; link.download = `sentor-usage-demo-${new Date(history[report.bounds.start].date).toISOString().slice(0, 10)}.csv`;
+      document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      $('announcement').textContent = 'Демонстрационный отчёт экспортирован в CSV';
+    });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') { selectedBucket = null; selectedDestination = null; render(); } });
+    render();
+    new ResizeObserver(() => { if (hoverBucket !== null) showTooltip(hoverBucket); }).observe($('history-plot'));
+  </script>
+</body>
+</html>

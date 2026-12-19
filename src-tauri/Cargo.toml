@@ -1,6 +1,6 @@
 [package]
 name = "sentor"
-version = "1.1.0"
+version = "1.2.0"
 description = "Sentor - VPN/proxy desktop client (Rust + Tauri 2)"
 edition = "2021"
 
@@ -17,6 +17,9 @@ url = "2"
 base64 = "0.22"
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+# Системный HTTP-наблюдатель: разбор заголовков из копий TCP-пакетов.
+httparse = "1"
+hyper = "1"
 flate2 = "1"
 regex = "1"
 html-escape = "0.2"
@@ -49,6 +52,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_Networking_WinInet",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
+  # Чтение SNI/HTTP Host для вкладки «Трафик» через WSAIoctl(SIO_RCVALL).
+  "Win32_System_IO",
   # LoadLibraryW/GetProcAddress (cqstt_session.rs): прямое WintunDeleteAdapter
   # для сирот — крейт wintun умеет удалять только свои, созданные в процессе
   "Win32_System_LibraryLoader",
@@ -58,10 +63,15 @@ windows-sys = { version = "0.61", features = [
   # них напрямую не импортируются
   "Win32_Storage",
   "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_Security_Cryptography_UI",
+  "Win32_UI_WindowsAndMessaging",
   "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Dns",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
 ] }
+ferrisetw = "1.2.0"
 
 [[bin]]
 name = "sentor"

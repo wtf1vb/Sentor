@@ -4,81 +4,176 @@
 <meta charset="utf-8"/>
 <title>Sentor — Проверка стратегий</title><script src="../sentor-shim.js"></script>
 <style>
-:root{--bg:#0f1218;--card:#171c26;--card2:#1e2530;--text:#e8ecf3;--muted:#8b94a7;--accent:#4f8cff;--ok:#31c48d;--bad:#f05252;--border:#262d3a}
+:root{--bg:#0f1218;--card:#171c26;--card2:#1e2530;--text:#e8ecf3;--muted:#8b94a7;--accent:#4f8cff;--ok:#31c48d;--bad:#f05252;--warn:#e3a008;--border:#262d3a}
 [data-theme="light"]{--bg:#f2f4f8;--card:#ffffff;--card2:#eef1f6;--text:#1a2233;--muted:#5c6578;--accent:#2f6fed;--ok:#0e9f6e;--bad:#e02424;--border:#dce1ea}
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:"Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text);padding:18px 20px;height:100vh;display:flex;flex-direction:column;gap:14px;overflow:hidden}
-.top{display:flex;align-items:center;gap:14px}
-h1{font-size:18px;font-weight:700;flex:1}
-.btn{background:var(--accent);border:none;color:#fff;border-radius:10px;padding:10px 16px;font-size:13px;font-weight:600;cursor:pointer}
+body{font-family:"Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--text);padding:14px 16px;height:100vh;display:flex;flex-direction:column;gap:10px;overflow:hidden;font-size:13px}
+button{font-family:inherit}
+.btn{background:var(--accent);border:none;color:#fff;border-radius:10px;padding:9px 15px;font-size:12.5px;font-weight:600;cursor:pointer}
 .btn:hover{filter:brightness(1.1)}
+.btn.ghost{background:var(--card2);color:var(--text);border:1px solid var(--border)}
 .btn:disabled{opacity:.45;cursor:default;filter:none}
-#status{font-size:13px;color:var(--muted);min-width:210px}
-.chk{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap}
-.chk input{accent-color:var(--accent);width:15px;height:15px;cursor:pointer;margin:0}
-.cols{flex:1;display:grid;grid-template-columns:1.45fr 1fr;gap:14px;min-height:0}
-table{width:100%;border-collapse:collapse;font-size:12.5px}
-td[title]{cursor:help}
-.pane{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px;overflow-y:auto;min-height:0}
-.pane h2{font-size:14px;margin-bottom:10px;color:var(--muted)}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:8px 6px;text-align:left;border-bottom:1px solid var(--border)}
-th{color:var(--muted);font-weight:600}
-th.sortable{cursor:pointer}
-th.sortable:hover{color:var(--text)}
-td.ok{color:var(--ok)}
-td.bad{color:var(--bad)}
-td.lat{font-variant-numeric:tabular-nums}
-tr.sel td{background:rgba(79,140,255,.08)}
-tr.sel td:first-child{border-left:3px solid var(--accent)}
-#logs{font-family:Consolas,monospace;font-size:12px;white-space:pre-wrap;color:var(--muted);line-height:1.5}
-.bottom{display:flex;align-items:center;gap:14px;font-size:13px}
-.bottom .lbl{color:var(--muted)}
-#sel{font-weight:700}
-#msg{color:var(--muted);font-size:12.5px;min-height:16px}
 .btn:active{transform:translateY(1px)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* ---- шапка ---- */
+.top{display:flex;align-items:center;gap:12px}
+h1{font-size:16px;font-weight:700;flex:1;display:flex;align-items:center;gap:8px}
+.chip{background:var(--card);border:1px solid var(--border);border-radius:999px;padding:5px 12px;font-size:12px;color:var(--muted);white-space:nowrap}
+.chip.done{color:var(--ok);border-color:rgba(49,196,141,.35)}
+.chip.run{color:var(--accent);border-color:rgba(79,140,255,.4)}
+.chk{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap}
+.chk input{accent-color:var(--accent);width:15px;height:15px;cursor:pointer;margin:0}
+
+/* ---- прогресс ---- */
+.prog{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:8px 14px}
+.bar{flex:1;height:8px;background:var(--card2);border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),#7aa8ff);border-radius:99px;transition:width .3s}
+.plabel{font-size:12px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.plabel b{color:var(--text)}
+
+/* ---- KPI + сервисные карточки ---- */
+.kpis{display:grid;grid-template-columns:1fr 1.3fr 1.3fr 1fr;gap:10px}
+.kpi{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:10px 14px;display:flex;gap:11px;align-items:center;min-width:0}
+.kpi .ic{width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:17px;flex:none}
+.kpi.ok .ic{background:rgba(49,196,141,.13)}
+.kpi.sel .ic{background:rgba(168,85,247,.13)}
+.kpi .t{font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.kpi .v{font-size:14px;font-weight:700;margin-top:2px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .s{font-size:10.5px;color:var(--muted);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* яркие статусы сервисов: сразу видно РАБОТАЕТ / НЕ РАБОТАЕТ */
+.svc{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:10px 14px;display:flex;gap:11px;align-items:center;min-width:0}
+.svc .ic{width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:19px;flex:none;background:var(--card2)}
+.svc .st{font-size:14px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.svc .s{font-size:10.5px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.svc.ok{background:linear-gradient(135deg,rgba(49,196,141,.18),rgba(49,196,141,.04));border-color:rgba(49,196,141,.55)}
+.svc.ok .st{color:var(--ok)}
+.svc.ok .ic{background:rgba(49,196,141,.18)}
+.svc.bad{background:linear-gradient(135deg,rgba(240,82,82,.2),rgba(240,82,82,.05));border-color:rgba(240,82,82,.6)}
+.svc.bad .st{color:var(--bad)}
+.svc.bad .ic{background:rgba(240,82,82,.18)}
+.svc.run{border-color:rgba(79,140,255,.45)}
+.svc.run .st{color:var(--accent)}
+
+/* ---- основная сетка ---- */
+.cols{flex:1;display:grid;grid-template-columns:1.5fr 1fr;gap:10px;min-height:0}
+.pane{background:var(--card);border:1px solid var(--border);border-radius:14px;overflow-y:auto;min-height:0;display:flex;flex-direction:column}
 .pane::-webkit-scrollbar{width:9px}
 .pane::-webkit-scrollbar-thumb{background:var(--border);border-radius:8px}
-@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* ---- список стратегий ---- */
+.tool{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--card);z-index:2;flex-wrap:wrap}
+.search{flex:1;min-width:140px;background:var(--card2);border:1px solid var(--border);border-radius:9px;padding:7px 11px;color:var(--text);font-size:12.5px;outline:none}
+.search:focus{border-color:var(--accent)}
+.fchips{display:flex;gap:6px}
+.fchip{border:1px solid var(--border);background:transparent;color:var(--muted);border-radius:999px;padding:5px 11px;font-size:11.5px;font-weight:600;cursor:pointer}
+.fchip.act{background:rgba(79,140,255,.14);border-color:rgba(79,140,255,.45);color:var(--accent)}
+.srow{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid color-mix(in srgb,var(--border) 55%,transparent)}
+.srow:hover{background:var(--card2)}
+.srow.sel{background:rgba(79,140,255,.07);box-shadow:inset 3px 0 0 var(--accent)}
+.srow.fail{opacity:.6;box-shadow:inset 3px 0 0 var(--bad)}
+.srow.run{background:rgba(79,140,255,.05);box-shadow:inset 3px 0 0 var(--accent)}
+.medal{width:20px;text-align:center;font-size:13px;flex:none}
+.sname{flex:0 1 180px;min-width:100px}
+.sname .nm{font-weight:600;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sname .sub{font-size:10px;color:var(--muted);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill{border-radius:999px;padding:2px 8px;font-size:10px;font-weight:700;white-space:nowrap}
+.pill.ok{background:rgba(49,196,141,.13);color:var(--ok)}
+.pill.bad{background:rgba(240,82,82,.13);color:var(--bad)}
+.pill.run{background:rgba(79,140,255,.12);color:var(--accent)}
+.ep{display:flex;gap:5px;flex:1;min-width:0}
+.epc{border-radius:7px;padding:3px 7px;font-size:10px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.epc.ok{background:rgba(49,196,141,.1);color:var(--ok)}
+.epc.bad{background:rgba(240,82,82,.1);color:var(--bad)}
+.epc.run{background:var(--card2);color:var(--muted)}
+.lat{width:100px;flex:none}
+.lat .num{font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
+.lat .track{height:5px;background:var(--card2);border-radius:99px;margin-top:4px;overflow:hidden}
+.lat .track i{display:block;height:100%;border-radius:99px}
+.btn.sm{padding:5px 10px;font-size:11px;border-radius:8px}
+
+/* ---- лог ---- */
+.loghead{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--card);z-index:2}
+.loghead h2{font-size:13px;color:var(--muted);flex:1}
+#logs{padding:12px 14px;font-family:Consolas,monospace;font-size:11.5px;line-height:1.6;color:var(--muted);white-space:pre-wrap}
+.ll-ok{color:var(--ok)}
+.ll-bad{color:var(--bad)}
+.ll-hl{color:var(--text)}
+
+/* ---- низ ---- */
+.bottom{display:flex;align-items:center;gap:14px;font-size:12.5px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:9px 14px}
+.bottom .lbl{color:var(--muted)}
+#sel{font-weight:700}
+.spacer{flex:1}
+
 /* ---- всплывающие уведомления ---- */
-#toasts{position:fixed;top:54px;right:20px;z-index:60;display:flex;flex-direction:column;gap:8px;max-width:380px}
+#toasts{position:fixed;top:50px;right:16px;z-index:60;display:flex;flex-direction:column;gap:8px;max-width:380px}
 .toast{background:var(--card);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:10px;padding:10px 14px;font-size:12.5px;line-height:1.45;box-shadow:0 8px 28px rgba(0,0,0,.35);color:var(--text);white-space:pre-wrap;word-break:break-word;cursor:pointer;animation:toastIn .22s ease;transition:opacity .25s,transform .25s}
 .toast.ok{border-left-color:var(--ok)}
 .toast.bad{border-left-color:var(--bad)}
 .toast.warn{border-left-color:var(--warn)}
 .toast.hide{opacity:0;transform:translateX(12px)}
 @keyframes toastIn{from{opacity:0;transform:translateX(16px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
+
 <div class="top">
   <h1>🔍 Проверка стратегий Zapret</h1>
-  <span id="status">Нажми «Начать проверку»</span>
-  <label class="chk" title="По завершении сам применит самый быстрый рабочий профиль"><input type="checkbox" id="autoSel" checked/>🏆 автовыбор лучшего</label>
-  <button class="btn" id="stopBtn" disabled>⏹ Стоп</button>
+  <span class="chip" id="chip">Нажми «Начать проверку»</span>
+  <label class="chk" title="По завершении сам применит самый быстрый рабочий профиль"><input type="checkbox" id="autoSel"/>🏆 автовыбор лучшего</label>
+  <button class="btn ghost" id="stopBtn" disabled>⏹ Стоп</button>
   <button class="btn" id="startBtn">🔄 Начать проверку</button>
 </div>
+
+<div class="prog">
+  <span class="plabel"><b id="pCnt">— / —</b> стратегий</span>
+  <div class="bar"><i id="pBar"></i></div>
+  <span class="plabel" id="pCur">текущая: —</span>
+</div>
+
+<div class="kpis">
+  <div class="kpi ok"><div class="ic">🟢</div><div style="min-width:0"><div class="t">Стратегии</div><div class="v" id="kOk">—</div><div class="s" id="kOkS">ещё не проверялось</div></div></div>
+  <div class="svc" id="svcDc" title="Discord работает, когда отвечают оба канала: API и Gateway"><div class="ic">💬</div><div style="min-width:0"><div class="st" id="svcDcSt">Discord: —</div><div class="s" id="svcDcS">API · Gateway</div></div></div>
+  <div class="svc" id="svcYt" title="YouTube: www.youtube.com/generate_204 через туннель профиля"><div class="ic">▶</div><div style="min-width:0"><div class="st" id="svcYtSt">YouTube: —</div><div class="s" id="svcYtS">youtube.com</div></div></div>
+  <div class="kpi sel"><div class="ic">🧩</div><div style="min-width:0"><div class="t">Применён</div><div class="v" id="kSel">—</div><div class="s" id="kSelS">текущий профиль zapret</div></div></div>
+</div>
+
 <div class="cols">
   <div class="pane">
-    <h2>Итоги (кликни «Задержка» для сортировки)</h2>
-    <table>
-      <thead><tr><th>Стратегия</th><th>Статус</th><th title="discord.com — HTTP/1.1, TLS 1.2, TLS 1.3 (наведи для деталей)">Discord API</th><th title="gateway.discord.gg — живое соединение клиента Discord">Gateway</th><th class="sortable" id="thLat">Задержка ⇅</th><th></th></tr></thead>
-      <tbody id="tbody"></tbody>
-    </table>
+    <div class="tool">
+      <input class="search" id="q" placeholder="поиск по названию…">
+      <div class="fchips" id="fchips">
+        <button class="fchip act">Все</button>
+        <button class="fchip">🟢 Рабочие</button>
+        <button class="fchip">🔴 Нерабочие</button>
+      </div>
+    </div>
+    <div id="rows"></div>
   </div>
+
   <div class="pane">
-    <h2>Логи проверки</h2>
+    <div class="loghead">
+      <h2>Лог проверки</h2>
+      <button class="fchip" id="copyLog">📋 Копировать</button>
+    </div>
     <div id="logs"></div>
   </div>
 </div>
+
 <div class="bottom">
   <span class="lbl">Выбран профиль:</span><span id="sel">—</span>
-  <span id="msg"></span>
+  <span class="spacer"></span>
+  <button class="btn ghost" id="retryBtn" title="Заново проверить только нерабочие стратегии">↻ Перепроверить неудачные</button>
+  <button class="btn ghost" id="csvBtn" title="Сохранить итоги проверки в CSV">⬇ Отчёт CSV</button>
 </div>
+
+<div id="toasts"></div>
+
 <script>
 const $=id=>document.getElementById(id);
-let sortDir=0,lastSort=-1,lastSig='',lastS=null,tmr=null,stopReq=false;
+let filter=0,tmr=null,lastSig='',lastLogs='',lastS=null,stopReq=false;
 /* ---------- всплывающие уведомления ---------- */
 let toastBox=null;
 function toast(msg,kind,ms){
@@ -95,16 +190,70 @@ function toast(msg,kind,ms){
  setTimeout(()=>killToast(t),ms||6000);
 }
 function killToast(t){if(!t.parentNode)return;t.classList.add('hide');setTimeout(()=>t.remove(),260)}
-$('thLat').onclick=()=>{sortDir=sortDir===1?-1:(sortDir===-1?0:1);poll();};
 // esc экранирует и кавычки: имя стратегии вставляется в атрибут data-n="…",
 // имя файла с " ломало бы разметку
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 let autoSel=localStorage.getItem('nc_autoselect')!=='0';
 $('autoSel').checked=autoSel;
 $('autoSel').onchange=e=>{autoSel=e.target.checked;localStorage.setItem('nc_autoselect',autoSel?'1':'0');};
-$('startBtn').onclick=async()=>{ stopReq=false;$('msg').textContent='⏳ Запускаю… (каждая стратегия проверяется ~4 сек)'; try{await window.go.main.App.CheckerStart(autoSel);}catch(e){$('msg').textContent='❌ '+e;} poll(); };
-$('stopBtn').onclick=async()=>{ stopReq=true;$('msg').textContent='⏹ Останавливаю…'; try{await window.go.main.App.CheckerStop();}catch(e){$('msg').textContent='❌ '+e;} poll(); };
-function render(s){
+
+function apiOk(r){return r.apiHttp||r.apiTls12||r.apiTls13}
+function gwOk(r){return r.gatewayHttp||r.gatewayTls12||r.gatewayTls13}
+function ytOk(r){return typeof r.youtubeMs==='number'&&r.youtubeMs>=0}
+function ms(v){return v>=0?v+' ms':'—'}
+function tlsTip(r,p){
+ const m=b=>b?'✓':'✗';
+ return 'HTTP/1.1: '+m(p==='api'?r.apiHttp:r.gatewayHttp)
+  +' · TLS 1.2: '+m(p==='api'?r.apiTls12:r.gatewayTls12)
+  +' · TLS 1.3: '+m(p==='api'?r.apiTls13:r.gatewayTls13);
+}
+
+$('startBtn').onclick=async()=>{
+ stopReq=false;
+ try{await window.go.main.App.CheckerStart(autoSel,false);}catch(e){toast('❌ '+e,'bad');}
+ poll();
+};
+$('stopBtn').onclick=async()=>{
+ stopReq=true;toast('⏹ Останавливаю…','warn');
+ try{await window.go.main.App.CheckerStop();}catch(e){toast('❌ '+e,'bad');}
+ poll();
+};
+$('retryBtn').onclick=async()=>{
+ stopReq=false;
+ const fails=(lastS&&lastS.results||[]).filter(r=>!r.ok).length;
+ if(!fails){toast('Нерабочих нет — проверять нечего','ok');return}
+ try{await window.go.main.App.CheckerStart(autoSel,true);}catch(e){toast('❌ '+e,'bad');}
+ poll();
+};
+$('csvBtn').onclick=()=>{
+ const rs=(lastS&&lastS.results||[]);
+ if(!rs.length){toast('Сначала запусти проверку','warn');return}
+ const lines=['стратегия;статус;discord;api_ms;gateway_ms;youtube_ms;задержка_ms'].concat(
+  rs.map(r=>[r.name,r.ok?'работает':'нет',r.discordOk?'✓':'✗',apiOk(r)?r.apiMs:'',gwOk(r)?r.gatewayMs:'',ytOk(r)?r.youtubeMs:'',r.latencyMs>=0?r.latencyMs:''].join(';')));
+ const blob=new Blob(['\ufeff'+lines.join('\n')],{type:'text/csv'});
+ const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='checker-report.csv';a.click();
+ toast('⬇ Отчёт сохранён: checker-report.csv','ok');
+};
+$('copyLog').onclick=()=>{
+ const t=$('logs').innerText;
+ if(navigator.clipboard&&t)navigator.clipboard.writeText(t).then(()=>toast('📋 Лог скопирован','ok'));
+};
+document.querySelectorAll('#fchips .fchip').forEach((b,i)=>b.onclick=()=>{
+ document.querySelectorAll('#fchips .fchip').forEach(x=>x.classList.remove('act'));
+ b.classList.add('act');filter=i;if(lastS)render(lastS,true);
+});
+$('q').oninput=()=>{if(lastS)render(lastS,true)};
+
+function visibleRows(){
+ const s=lastS;let list=(s.results||[]).slice();
+ if(filter===1)list=list.filter(r=>r.ok);
+ if(filter===2)list=list.filter(r=>!r.ok);
+ const q=$('q').value.trim().toLowerCase();
+ if(q)list=list.filter(r=>r.name.toLowerCase().includes(q));
+ list.sort((a,b)=>(a.latencyMs<0?1e15:a.latencyMs)-(b.latencyMs<0?1e15:b.latencyMs));
+ return list;
+}
+function render(s,force){
  const prev=lastS;
  lastS=s;
  /* проверка только что закончила работать — тост: остановлена или итог */
@@ -116,37 +265,83 @@ function render(s){
   }
   stopReq=false;
  }
- $('status').textContent=s.running?'⏳ Проверка идёт…':(s.done?'✅ Проверка завершена':'Нажми «Начать проверку»');
+ /* шапка + кнопки */
+ const chip=$('chip');
+ if(s.running){chip.className='chip run';chip.textContent='⏳ Проверка идёт…'}
+ else if(s.restored){chip.className='chip done';chip.textContent='🕘 Результат прошлой проверки'}
+ else if(s.done){chip.className='chip done';chip.textContent='✅ Проверка завершена'}
+ else{chip.className='chip';chip.textContent='Нажми «Начать проверку»'}
  $('startBtn').disabled=s.running;
  $('stopBtn').disabled=!s.running;
- $('sel').textContent=s.selected||'—';
+ $('retryBtn').disabled=s.running;
+ const fails=(s.results||[]).filter(r=>!r.ok).length;
+ $('retryBtn').textContent='↻ Перепроверить неудачные'+(fails?' ('+fails+')':'');
+ /* прогресс */
+ const tot=s.total||0,pr=s.progress||0;
+ $('pCnt').textContent=tot?(pr+' / '+tot):'— / —';
+ $('pBar').style.width=(tot?Math.min(100,pr/tot*100):0)+'%';
+ $('pCur').textContent=s.running?'проверка идёт…':(s.restored?'результат прошлой проверки':(s.done?'проверка завершена':'текущая: —'));
+ /* KPI: счётчик стратегий */
+ const res=(s.results||[]),oks=res.filter(r=>r.ok);
+ const den=(s.running&&s.total)?s.total:res.length;
+ $('kOk').textContent=den?(oks.length+' из '+den):'—';
+ $('kOkS').textContent=res.length?((res.length-oks.length)+' не прошло · проверено '+res.length+(s.running&&s.total?(' из '+s.total):'')):'ещё не проверялось';
+ $('kSel').textContent=s.selected||'—';
+ /* сервисные карточки: статус ВЫБРАННОГО профиля */
+ renderSvc(s,res);
+ /* строки */
+ renderRows(s);
+ /* лог */
  const logs=(s.logs||[]).join('\n');
  if($('logs').textContent!==logs){$('logs').textContent=logs;$('logs').scrollTop=$('logs').scrollHeight;}
- const sig=(s.results||[]).map(r=>r.name+'\x1f'+r.ok+'\x1f'+r.latencyMs+'\x1f'+r.discordOk+'\x1f'+r.apiHttp+r.apiTls12+r.apiTls13+'\x1f'+r.gatewayHttp+r.gatewayTls12+r.gatewayTls13+'\x1f'+r.apiMs+'\x1f'+r.gatewayMs).join('\x1e')+'|'+s.selected+'|'+s.running;
- if(sig===lastSig&&sortDir===lastSort)return;
- lastSig=sig;lastSort=sortDir;
- let rows=(s.results||[]).slice();
- if(sortDir!==0){rows.sort((a,b)=>{const av=a.latencyMs<0?1e15:a.latencyMs,bv=b.latencyMs<0?1e15:b.latencyMs;return (av-bv)*sortDir;});}
- const tb=$('tbody');tb.innerHTML='';
- for(const r of rows){
-  const tr=document.createElement('tr');
-  if(s.selected===r.name)tr.classList.add('sel');
-  const lat=r.latencyMs>=0?r.latencyMs+' ms':'—';
-  const mkCell=(h,t12,t13,ms)=>{
-   const okk=h||t12||t13;
-   const tip='HTTP/1.1: '+(h?'✓':'✗')+' · TLS 1.2: '+(t12?'✓':'✗')+' · TLS 1.3: '+(t13?'✓':'✗');
-   return '<td class="'+(okk?'ok':'bad')+'" title="'+tip+'">'+(okk?('✓ '+(ms>=0?ms+' ms':'')):'✗')+'</td>';
-  };
-  tr.innerHTML='<td>'+esc(r.name)+'</td><td class="'+(r.ok?'ok':'bad')+'">'+(r.ok?'🟢 работает':'🔴 не работает')+'</td>'+mkCell(r.apiHttp,r.apiTls12,r.apiTls13,r.apiMs)+mkCell(r.gatewayHttp,r.gatewayTls12,r.gatewayTls13,r.gatewayMs)+'<td class="lat">'+lat+'</td><td><button class="btn" data-n="'+esc(r.name)+'" '+(s.running?'disabled':'')+'>Выбрать</button></td>';
-  tb.appendChild(tr);
- }
- tb.querySelectorAll('button').forEach(b=>b.onclick=async()=>{
-  b.disabled=true;$('msg').textContent='⏳ Применяю профиль…';
+ $('sel').textContent=s.selected||'—';
+}
+function renderSvc(s,res){
+ const sel=res.find(r=>r.name===s.selected);
+ const dcN=res.filter(r=>apiOk(r)||gwOk(r)).length;
+ const ytN=res.filter(r=>ytOk(r)).length;
+ const tail=res.length?(' · из проверенных работает в '+dcN):'';
+ const tailY=res.length?(' · из проверенных работает в '+ytN):'';
+ const set=(stId,sId,el,st,cls,s)=>{$(stId).textContent=st;el.className='svc '+cls;$(sId).textContent=s;};
+ if(s.running){set('svcDcSt','svcDcS',$('svcDc'),'Discord: ⏳ проверка идёт…','run','API · Gateway');}
+ else if(!res.length){set('svcDcSt','svcDcS',$('svcDc'),'Discord: —','','API · Gateway');}
+ else if(sel&&apiOk(sel)&&gwOk(sel)){set('svcDcSt','svcDcS',$('svcDc'),'Discord: 🟢 РАБОТАЕТ','ok','API '+ms(sel.apiMs)+' · GW '+ms(sel.gatewayMs)+tail);}
+ else if(sel&&(apiOk(sel)||gwOk(sel))){set('svcDcSt','svcDcS',$('svcDc'),'Discord: 🟡 ЧАСТИЧНО','bad','API '+(apiOk(sel)?'✓ '+ms(sel.apiMs):'✗')+' · GW '+(gwOk(sel)?'✓ '+ms(sel.gatewayMs):'✗')+tail);}
+ else{set('svcDcSt','svcDcS',$('svcDc'),'Discord: 🔴 НЕ РАБОТАЕТ','bad','API ✗ · GW ✗'+tail);}
+ if(s.running){set('svcYtSt','svcYtS',$('svcYt'),'YouTube: ⏳ проверка идёт…','run','youtube.com');}
+ else if(!res.length){set('svcYtSt','svcYtS',$('svcYt'),'YouTube: —','','youtube.com');}
+ else if(sel&&ytOk(sel)){set('svcYtSt','svcYtS',$('svcYt'),'YouTube: 🟢 РАБОТАЕТ','ok','✓ '+ms(sel.youtubeMs)+tailY);}
+ else{set('svcYtSt','svcYtS',$('svcYt'),'YouTube: 🔴 НЕ РАБОТАЕТ','bad','не отвечает'+tailY);}
+}
+function renderRows(s){
+ const list=visibleRows();
+ const oks=(s.results||[]).filter(r=>r.ok&&r.latencyMs>=0);
+ const maxL=Math.max(1,...oks.map(r=>r.latencyMs));
+ const top3=oks.slice().sort((a,b)=>a.latencyMs-b.latencyMs).slice(0,3).map(r=>r.name);
+ const medalFor=n=>{const i=top3.indexOf(n);return i>=0?['🥇','🥈','🥉'][i]:''};
+ $('rows').innerHTML=list.map(r=>{
+  const selCls=r.name===s.selected?' sel':(!r.ok?' fail':'');
+  const pill='<span class="pill '+(r.ok?'ok':'bad')+'">'+(r.ok?'🟢 работает':'🔴 нет')+'</span>';
+  const epc=(good,v,tip)=>'<span class="epc '+(good?'ok':'bad')+'" title="'+tip+'">'+(good?('✓ '+ms(v)):'✗')+'</span>';
+  const eps='<div class="ep">'
+   +'<span class="epc '+(apiOk(r)?'ok':'bad')+'" title="'+tlsTip(r,'api')+'">API '+(apiOk(r)?r.apiMs:'✗')+'</span>'
+   +'<span class="epc '+(gwOk(r)?'ok':'bad')+'" title="'+tlsTip(r,'gw')+'">GW '+(gwOk(r)?r.gatewayMs:'✗')+'</span>'
+   +(ytOk(r)?'<span class="epc ok" title="www.youtube.com">YT '+r.youtubeMs+'</span>':'<span class="epc bad" title="www.youtube.com не отвечает">YT ✗</span>')
+   +'</div>';
+  const bar=r.ok&&r.latencyMs>=0?'<i style="width:'+Math.max(8,r.latencyMs/maxL*100)+'%;background:'+(r.latencyMs/maxL>.66?'var(--ok)':r.latencyMs/maxL>.33?'var(--warn)':'#f0a052')+'"></i>':'<i style="width:0"></i>';
+  return '<div class="srow'+selCls+'"><div class="medal">'+medalFor(r.name)+'</div>'
+   +'<div class="sname"><div class="nm">'+esc(r.name)+'</div><div class="sub">'+(r.ok?'прошла проверку':'не отвечает через туннель')+'</div></div>'
+   +pill+eps
+   +'<div class="lat"><span class="num">'+ms(r.latencyMs)+'</span><div class="track">'+bar+'</div></div>'
+   +'<button class="btn '+(r.name===s.selected?'':'ghost')+' sm" data-n="'+esc(r.name)+'" '+(s.running?'disabled':'')+'>'+(r.name===s.selected?'✓ выбран':'Выбрать')+'</button></div>';
+ }).join('')||'<div style="padding:16px;color:var(--muted)">'+(lastS&&(lastS.results||[]).length?'ничего не найдено':'Запусти проверку — здесь появится список стратегий')+'</div>';
+ $('rows').querySelectorAll('[data-n]').forEach(b=>b.onclick=async()=>{
+  if(lastS&&lastS.running)return;
+  b.disabled=true;
   try{
    const r=await window.go.main.App.CheckerSelect(b.dataset.n);
-   $('msg').textContent=r;
    toast(r);
-  }catch(e){$('msg').textContent='❌ '+e;toast('❌ '+e,'bad');}
+  }catch(e){toast('❌ '+e,'bad');}
   poll();
  });
 }

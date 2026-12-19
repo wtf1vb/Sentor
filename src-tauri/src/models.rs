@@ -65,7 +65,7 @@ pub struct ToolSources {
 
 // ---------- checker ----------
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckResult {
     pub name: String,
@@ -80,6 +80,7 @@ pub struct CheckResult {
     pub gateway_tls12: bool,
     pub gateway_tls13: bool,
     pub gateway_ms: i64,
+    pub youtube_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -90,6 +91,9 @@ pub struct CheckerState {
     pub logs: Vec<String>,
     pub results: Vec<CheckResult>,
     pub selected: String,
+    pub total: usize,
+    pub progress: usize,
+    pub restored: bool,
 }
 
 // ---------- vpn ----------

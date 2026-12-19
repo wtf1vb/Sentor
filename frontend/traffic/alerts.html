@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Sentor — alerts</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1118; --panel: #111720; --raised: #19222f; --input: #141d29;
+      --text: #e5ebf4; --muted: #8492a7; --subtle: #63738a;
+      --line: #253143; --soft-line: #1b2533; --accent: #73a7ff;
+      --down: #68d6ab; --up: #91a4ff; --orange: #f0bd76; --red: #ee8d94;
+      --hover: #182434; --selected: #1b304a;
+      --steam: #71adeb; --edge: #63c9ac; --code: #b4a1f1; --ayu: #d39adf; --system: #d9b67e; --curl: #7ca5ad;
+    }
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #f1f4f9; --panel: #fff; --raised: #e8eef7; --input: #edf2f8;
+      --text: #243248; --muted: #627187; --subtle: #748297;
+      --line: #ced8e6; --soft-line: #e4eaf2; --accent: #286bcc;
+      --down: #168761; --up: #6559cf; --orange: #a56919; --red: #c54f60;
+      --hover: #ecf2fa; --selected: #e0ecfd;
+      --steam: #347ab8; --edge: #198766; --code: #8361c9; --ayu: #ab5bb8; --system: #a57a34; --curl: #43838e;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; height: 100dvh; min-height: 480px; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); color: var(--text); font: 13px/1.45 "Segoe UI", system-ui, sans-serif; }
+    body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: radial-gradient(ellipse at 8% 0%, #3379c51c, transparent 45%), radial-gradient(ellipse at 75% -20%, #17ac8a12, transparent 48%); }
+    button, input, select { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    button:disabled { opacity: .4; cursor: default; }
+    a { color: inherit; text-decoration: none; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    input::placeholder { color: var(--muted); }
+    svg.icon { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
+    .topbar { display: flex; align-items: center; gap: 14px; padding: 20px 24px 17px; }
+    h1 { margin: 0; font-size: 23px; line-height: 1.2; letter-spacing: -.6px; }
+    .top-divider { width: 1px; height: 17px; background: var(--line); }
+    .top-subtitle { color: var(--muted); font-size: 12px; }
+    .top-actions { margin-left: auto; display: flex; align-items: center; gap: 14px; }
+    .demo { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 10px; }
+    .demo::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--orange); }
+    .button { display: inline-flex; gap: 6px; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; background: var(--panel); color: var(--text); font-size: 10.5px; white-space: nowrap; }
+    .button:hover:not(:disabled) { background: var(--hover); border-color: var(--subtle); }
+    .button svg { width: 13px; height: 13px; }
+    .button.primary { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); }
+    .text-button { border: 0; padding: 1px 0; background: transparent; color: var(--accent); font-size: 10.5px; }
+    .icon-button { display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 4px; padding: 3px; background: transparent; color: var(--muted); }
+    .icon-button:hover { background: var(--hover); color: var(--text); }
+    .icon-button svg { width: 14px; height: 14px; }
+    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 85px 211px minmax(0, 1fr); border: 1px solid var(--line); border-left: 0; margin: 0 16px 15px; }
+    .rail { border-right: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 60%, transparent); padding: 12px 6px; display: flex; flex-direction: column; gap: 7px; }
+    .rail-item { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; min-height: 53px; border: 0; background: transparent; border-radius: 7px; font-size: 9px; text-align: center; color: var(--muted); line-height: 1.2; }
+    a.rail-item:hover { background: var(--hover); }
+    .rail-item svg { width: 19px; height: 19px; }
+    .rail-item.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); }
+    .rail-item.active::before { content: ""; position: absolute; left: -6px; height: 24px; width: 2px; border-radius: 2px; background: var(--accent); }
+    .rail-badge { position: absolute; top: 2px; right: 10px; border: 2px solid var(--panel); border-radius: 9px; min-width: 16px; padding: 1px 3px; background: var(--accent); color: var(--bg); font-size: 8px; font-weight: 700; }
+    .rail-bottom { margin-top: auto; color: var(--subtle); font-size: 9px; text-align: center; letter-spacing: 1.3px; }
+    .app-sidebar { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+    .app-search-wrap { padding: 13px 11px 10px; position: relative; }
+    .app-search-wrap > svg { position: absolute; left: 21px; top: 23px; width: 13px; height: 13px; color: var(--muted); }
+    .app-search { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px 7px 28px; color: var(--text); background: var(--input); font-size: 10.5px; }
+    .sidebar-caption { padding: 1px 14px 10px; color: var(--subtle); font-size: 9px; }
+    .app-list { padding: 0 7px; overflow: auto; flex: 1; }
+    .app-row { display: flex; align-items: center; width: 100%; gap: 9px; padding: 10px 7px; border-radius: 7px; border: 1px solid transparent; background: transparent; text-align: left; margin-bottom: 3px; }
+    .app-row:hover { background: var(--hover); }
+    .app-row.active { border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+    .app-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 7px; background: color-mix(in srgb, var(--app-color, var(--accent)) 14%, var(--panel)); color: var(--app-color, var(--accent)); font-size: 12px; font-weight: 700; flex: none; }
+    .app-copy { flex: 1; min-width: 0; }
+    .app-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 600; }
+    .app-meta { display: block; color: var(--muted); font-size: 9px; margin-top: 3px; }
+    .unread-count { display: inline-flex; justify-content: center; align-items: center; min-width: 17px; height: 17px; border-radius: 4px; color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); font: 10px Consolas, monospace; }
+    .sidebar-note { margin: 14px 14px 16px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; line-height: 1.7; }
+    .sidebar-note b { color: var(--text); font-weight: 500; }
+    .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .main-scroll { flex: 1; min-height: 0; overflow: auto; padding: 21px 22px; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+    .page-heading { display: flex; align-items: center; gap: 13px; margin-bottom: 17px; }
+    h2 { font-size: 23px; line-height: 1.2; letter-spacing: -.6px; margin: 0; font-weight: 650; }
+    .heading-sub { font-size: 11px; color: var(--muted); margin-top: 6px; }
+    .heading-actions { display: flex; gap: 7px; margin-left: auto; }
+    .summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 18px; border: 1px solid var(--line); border-radius: 7px; background: linear-gradient(110deg, color-mix(in srgb, var(--accent) 5%, var(--panel)), var(--panel) 65%); overflow: hidden; }
+    .summary-item { display: flex; align-items: center; gap: 12px; border: 0; border-right: 1px solid var(--line); background: transparent; padding: 13px 16px; text-align: left; }
+    .summary-item:last-child { border-right: 0; }
+    .summary-item:hover { background: var(--hover); }
+    .summary-value { font: 600 28px/1.2 Consolas, monospace; letter-spacing: -.8px; color: var(--accent); }
+    .summary-item.attention .summary-value { color: var(--orange); }
+    .summary-label { display: block; font-size: 10px; }
+    .summary-sub { display: block; font-size: 9px; color: var(--subtle); margin-top: 2px; }
+    .view-bar { display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--line); margin-bottom: 13px; }
+    .view-tab { display: inline-flex; align-items: center; gap: 7px; padding: 0 2px 10px; margin-right: 17px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: 11px; }
+    .view-tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+    .tab-count { font: 9px Consolas, monospace; color: var(--subtle); }
+    .mode-note { margin-left: auto; color: var(--subtle); font-size: 9px; display: inline-flex; align-items: center; gap: 6px; padding-bottom: 10px; }
+    .mode-dot { width: 5px; height: 5px; background: var(--down); border-radius: 50%; }
+    .mode-note.paused .mode-dot { background: var(--orange); }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 11px; }
+    .search-wrap { position: relative; min-width: 160px; flex: 1; }
+    .search-wrap > svg { position: absolute; width: 13px; height: 13px; left: 9px; top: 9px; color: var(--muted); }
+    .search { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px 7px 28px; background: var(--input); color: var(--text); font-size: 10.5px; }
+    select { border: 1px solid var(--line); border-radius: 6px; padding: 6px 23px 6px 8px; background: var(--input); color: var(--text); font-size: 10.5px; cursor: pointer; max-width: 100%; }
+    .mobile-app { display: none; max-width: 170px; }
+    .filter-line { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+    .segmented { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); max-width: 100%; }
+    .segmented button { font-size: 10px; color: var(--muted); border: 0; background: transparent; border-radius: 4px; padding: 4px 9px; white-space: nowrap; }
+    .segmented button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); }
+    .filter-count { margin-left: auto; color: var(--subtle); font-size: 9px; }
+    .filter-chip { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); font-size: 10px; }
+    .content-grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; align-items: start; gap: 18px; }
+    .feed { min-width: 0; }
+    .date-heading { display: flex; align-items: center; gap: 9px; color: var(--subtle); font-size: 9px; margin: 2px 0 10px; }
+    .date-heading::after { content: ""; height: 1px; background: var(--soft-line); flex: 1; }
+    .event-card { position: relative; padding: 13px 14px; margin-bottom: 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); cursor: pointer; }
+    .event-card:hover { background: color-mix(in srgb, var(--hover) 60%, var(--panel)); border-color: var(--subtle); }
+    .event-card.selected { background: color-mix(in srgb, var(--selected) 38%, var(--panel)); border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); }
+    .event-card.is-new::before { content: ""; position: absolute; width: 2px; height: 27px; left: -1px; top: 17px; background: var(--accent); border-radius: 2px; }
+    .event-top { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+    .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 8.5px; border-radius: 4px; padding: 2px 5px; line-height: 1.3; color: var(--severity-color, var(--muted)); background: color-mix(in srgb, var(--severity-color, var(--muted)) 10%, transparent); }
+    .badge svg { width: 10px; height: 10px; }
+    .event-type { color: var(--subtle); font-size: 9px; }
+    .event-time { margin-left: auto; color: var(--muted); font: 9px Consolas, monospace; }
+    .new-dot { width: 5px; height: 5px; background: var(--accent); border-radius: 50%; }
+    .event-title { font-size: 12px; font-weight: 600; margin: 0; line-height: 1.5; }
+    .event-description { color: var(--muted); font-size: 10px; margin: 4px 0 10px; line-height: 1.6; }
+    .event-footer { display: flex; align-items: center; gap: 8px; color: var(--subtle); font-size: 9px; flex-wrap: wrap; }
+    .event-app { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-size: 9px; }
+    .app-dot { display: inline-block; background: var(--app-color, var(--accent)); width: 5px; height: 5px; border-radius: 50%; flex: none; }
+    .event-route { border-left: 1px solid var(--line); padding-left: 8px; }
+    .repeat-count { margin-left: auto; padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; white-space: nowrap; }
+    .card-read { padding: 2px 4px; border: 0; background: transparent; color: var(--muted); font-size: 9px; }
+    .card-read:hover { color: var(--accent); }
+    .empty { border: 1px dashed var(--line); border-radius: 7px; padding: 35px 15px; text-align: center; color: var(--muted); font-size: 11px; }
+    .empty > svg { width: 28px; height: 28px; margin-bottom: 12px; color: var(--subtle); }
+    .empty strong { display: block; color: var(--text); font-size: 12px; font-weight: 500; margin-bottom: 5px; }
+    .empty .text-button { margin-top: 13px; }
+    .inspector { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); overflow: hidden; position: sticky; top: 0; min-width: 0; }
+    .inspector-top { padding: 13px 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); }
+    .inspector-top > span { color: var(--muted); font-size: 10px; }
+    .detail-close { display: none; }
+    .detail-content { padding: 15px; }
+    .detail-content h3 { margin: 9px 0 5px; font-size: 15px; line-height: 1.45; font-weight: 600; }
+    .detail-intro { color: var(--muted); font-size: 10px; line-height: 1.7; margin: 0 0 14px; }
+    .fact-highlight { padding: 12px; background: var(--input); border: 1px solid var(--line); border-radius: 6px; margin-bottom: 15px; }
+    .highlight-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .highlight-value { font: 600 23px Consolas, monospace; color: var(--severity-color, var(--accent)); }
+    .highlight-value small { font: 10px "Segoe UI", sans-serif; color: var(--muted); }
+    .highlight-note { color: var(--muted); font-size: 9px; margin-top: 5px; }
+    .mini-chart { display: block; width: 100%; height: 73px; margin: 9px 0 0; }
+    .mini-chart text { font: 8px "Segoe UI", sans-serif; fill: var(--muted); }
+    .progress { display: block; height: 4px; border-radius: 3px; background: var(--line); overflow: hidden; margin-top: 12px; }
+    .progress i { display: block; height: 100%; background: var(--severity-color, var(--accent)); }
+    .detail-label { margin: 16px 0 8px; font-size: 10px; font-weight: 600; }
+    .facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 10px; font-size: 9.5px; margin: 0; }
+    .facts dt { color: var(--muted); }
+    .facts dd { margin: 0; overflow-wrap: anywhere; }
+    .rule-reference { padding: 10px 11px; background: var(--input); border: 1px solid var(--line); border-radius: 6px; }
+    .rule-reference strong { display: block; font-size: 10px; font-weight: 500; margin-bottom: 5px; }
+    .rule-reference p { color: var(--muted); font-size: 9px; margin: 0 0 7px; line-height: 1.6; }
+    .rule-reference .text-button { font-size: 9px; }
+    .repeat-history { margin: 0; padding: 0; list-style: none; display: grid; gap: 5px; }
+    .repeat-history li { display: flex; justify-content: space-between; gap: 8px; font-size: 9px; color: var(--muted); }
+    .repeat-history time { font: 9px Consolas, monospace; }
+    .detail-actions { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 17px; }
+    .detail-actions .button { flex: 1; font-size: 9px; }
+    .detail-app-filter { font-size: 9px; margin-top: 11px; }
+    .detail-backdrop { position: fixed; inset: 0; background: #04091080; z-index: 20; }
+    .rules-heading { display: flex; align-items: center; gap: 10px; margin-bottom: 13px; }
+    .rules-heading p { margin: 0; color: var(--muted); font-size: 10px; flex: 1; }
+    .rules-heading .button { font-size: 9px; }
+    .rule-list { display: grid; gap: 11px; }
+    .rule-card { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 13px; padding: 17px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+    .rule-card.disabled { background: color-mix(in srgb, var(--panel) 60%, transparent); }
+    .rule-card.disabled .rule-symbol { opacity: .4; }
+    .rule-symbol { display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); }
+    .rule-title { font-size: 12px; font-weight: 600; margin: 0; }
+    .rule-condition { color: var(--muted); font-size: 10px; line-height: 1.7; margin: 5px 0 8px; }
+    .rule-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; color: var(--subtle); font-size: 9px; }
+    .rule-controls { display: flex; flex-direction: column; align-items: flex-end; gap: 13px; }
+    .switch { width: 29px; height: 17px; padding: 2px; border: 1px solid var(--subtle); border-radius: 10px; background: var(--raised); }
+    .switch i { display: block; width: 11px; height: 11px; border-radius: 50%; background: var(--muted); }
+    .switch[aria-checked="true"] { background: color-mix(in srgb, var(--accent) 28%, var(--panel)); border-color: var(--accent); }
+    .switch[aria-checked="true"] i { margin-left: 12px; background: var(--accent); }
+    .rule-buttons { display: flex; gap: 12px; align-items: center; }
+    .rule-buttons .text-button { font-size: 9px; }
+    .pause-banner { display: flex; align-items: center; gap: 8px; margin-bottom: 13px; padding: 10px 12px; color: var(--orange); border: 1px solid color-mix(in srgb, var(--orange) 30%, var(--line)); border-radius: 6px; background: color-mix(in srgb, var(--orange) 5%, var(--panel)); font-size: 10px; }
+    .rules-foot { margin: 15px 0 0; color: var(--subtle); font-size: 9px; line-height: 1.7; }
+    .statusbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 13px; min-height: 32px; border-top: 1px solid var(--line); color: var(--subtle); font-size: 9px; flex-wrap: wrap; }
+    .statusbar a { color: var(--accent); }
+    dialog { width: 560px; max-width: calc(100vw - 28px); max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); box-shadow: 0 25px 90px #0006; }
+    dialog::backdrop { background: #040910b3; }
+    .dialog-heading { display: flex; gap: 10px; align-items: start; padding: 19px 21px 15px; border-bottom: 1px solid var(--line); }
+    .dialog-heading h3 { font-size: 17px; font-weight: 600; margin: 0 0 4px; }
+    .dialog-heading p { color: var(--muted); font-size: 10px; margin: 0; }
+    .dialog-heading .icon-button { margin-left: auto; }
+    .form-body { padding: 18px 21px; display: grid; gap: 14px; }
+    .form-field { display: flex; flex-direction: column; gap: 6px; font-size: 10px; color: var(--muted); min-width: 0; }
+    .form-field input, .form-field select { width: 100%; padding: 8px 9px; font-size: 11px; border: 1px solid var(--line); border-radius: 6px; background: var(--input); color: var(--text); min-width: 0; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+    .condition-fields { border: 1px solid var(--line); border-radius: 6px; padding: 12px; background: color-mix(in srgb, var(--raised) 25%, var(--panel)); }
+    .condition-fields .form-grid { gap: 12px; }
+    .condition-explanation { font-size: 10px; line-height: 1.7; color: var(--muted); margin: 0; }
+    .rule-preview { border-left: 2px solid var(--accent); padding: 1px 0 1px 11px; }
+    .rule-preview strong { display: block; font-size: 10px; font-weight: 600; margin-bottom: 5px; }
+    .rule-preview p { font-size: 10px; line-height: 1.7; color: var(--muted); margin: 0; overflow-wrap: anywhere; }
+    .dialog-actions { padding: 13px 21px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: flex-end; gap: 9px; }
+    .dialog-actions .dialog-note { margin-right: auto; color: var(--subtle); font-size: 9px; }
+    .toast { position: fixed; z-index: 60; bottom: 48px; left: 50%; transform: translateX(-50%); max-width: calc(100vw - 28px); padding: 10px 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--raised); box-shadow: 0 10px 25px #0003; font-size: 11px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+    @media (min-width: 1700px) { .main-scroll { padding: 24px 28px; } .content-grid { grid-template-columns: minmax(0, 1fr) 340px; gap: 22px; } .event-card { padding: 16px 18px; } .event-title { font-size: 13px; } .event-description { font-size: 11px; } }
+    @media (max-width: 1400px) {
+      .content-grid { grid-template-columns: minmax(0, 1fr); }
+      .inspector { display: none; }
+      .inspector.open { display: block; position: fixed; z-index: 21; right: 18px; top: 83px; bottom: 48px; width: 340px; max-width: calc(100vw - 105px); overflow: auto; }
+      .detail-close { display: inline-flex; }
+    }
+    @media (max-width: 1200px) {
+      .workspace { grid-template-columns: 76px 190px minmax(0, 1fr); margin: 0 10px 10px; }
+      .main-scroll { padding: 18px 16px; }
+      .summary-item { padding: 12px; gap: 9px; }
+      .summary-value { font-size: 25px; }
+      .summary-sub { font-size: 8px; }
+      .heading-sub { font-size: 10px; }
+      .heading-actions .read-label { display: none; }
+    }
+    @media (max-width: 960px) {
+      .workspace { grid-template-columns: 69px 175px minmax(0, 1fr); }
+      .rail-item { font-size: 8px; }
+      .main-scroll { padding: 17px 14px; }
+      h2 { font-size: 21px; }
+      .summary { margin-bottom: 15px; }
+      .summary-item { align-items: start; flex-direction: column; gap: 3px; padding: 10px 12px; }
+      .summary-sub { display: none; }
+      .mode-note { font-size: 8px; }
+      .rule-card { padding: 14px; gap: 10px; grid-template-columns: 28px minmax(0, 1fr) auto; }
+      .rule-symbol { width: 28px; height: 28px; }
+      .rule-buttons { gap: 8px; flex-direction: column; align-items: flex-end; }
+    }
+    @media (max-width: 760px) {
+      .workspace { grid-template-columns: 60px minmax(0, 1fr); margin: 0 7px 7px; }
+      .app-sidebar { display: none; }
+      .rail { padding-left: 3px; padding-right: 3px; }
+      .rail-item { font-size: 7.5px; }
+      .rail-item.active::before { left: -3px; }
+      .topbar { padding: 15px 14px 13px; }
+      h1 { font-size: 20px; }
+      .top-divider, .top-subtitle, .demo { display: none; }
+      .mobile-app { display: block; }
+      .toolbar { gap: 7px; }
+      .toolbar .search-wrap { min-width: 150px; }
+      .status-extra { display: none; }
+      .inspector.open { top: 68px; bottom: 44px; right: 9px; }
+    }
+    @media (max-width: 550px) {
+      .main-scroll { padding: 15px 11px; }
+      .page-heading { align-items: start; gap: 8px; margin-bottom: 14px; }
+      h2 { font-size: 19px; }
+      .heading-sub { font-size: 9px; max-width: 175px; line-height: 1.6; }
+      .heading-actions { gap: 5px; }
+      .heading-actions .button { padding: 6px; }
+      .heading-actions .new-rule-label { display: none; }
+      .summary-item { padding: 9px 8px; }
+      .summary-value { font-size: 23px; }
+      .summary-label { font-size: 8.5px; }
+      .view-tab { margin-right: 5px; font-size: 10px; gap: 5px; }
+      .mode-note { display: none; }
+      .toolbar .search-wrap { flex-basis: 100%; }
+      .toolbar select { font-size: 9px; padding-left: 6px; padding-right: 19px; }
+      .toolbar .mobile-app { max-width: 118px; }
+      .segmented { gap: 1px; padding: 2px; }
+      .segmented button { padding: 4px 6px; font-size: 8.5px; }
+      .filter-line { gap: 7px; }
+      .filter-count { margin-left: 0; }
+      .event-card { padding: 11px; }
+      .event-title { font-size: 11px; }
+      .event-description { font-size: 9.5px; }
+      .event-footer { gap: 6px; font-size: 8px; }
+      .event-app { font-size: 8px; }
+      .repeat-count { margin-left: 0; }
+      .card-read { margin-left: auto; font-size: 8px; }
+      .rule-card { grid-template-columns: minmax(0, 1fr) 40px; padding: 12px; gap: 9px; }
+      .rule-symbol { display: none; }
+      .rule-title { font-size: 11px; }
+      .rule-condition { font-size: 9.5px; }
+      .rules-heading { align-items: start; flex-wrap: wrap; }
+      .rules-heading p { font-size: 9px; min-width: 140px; }
+      .form-body { padding: 16px; gap: 12px; }
+      .dialog-heading { padding: 16px; }
+      .dialog-actions { padding: 12px 16px; }
+      .form-grid { gap: 10px; }
+      .dialog-note { display: none; }
+      .inspector.open { max-width: calc(100vw - 84px); }
+    }
+  </style>
+<link rel="stylesheet" href="./live.css">
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true"><defs>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="pie" viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11H10ZM14 2v8h8a9 9 0 0 0-8-8Z"/></symbol>
+    <symbol id="bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="double-check" viewBox="0 0 24 24"><path d="m2 12 5 5L18 6m-6 10 3 1 7-8"/></symbol>
+    <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></symbol>
+    <symbol id="warning" viewBox="0 0 24 24"><path d="m12 3 10 18H2ZM12 9v5m0 3h.01"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6l4 2"/></symbol>
+    <symbol id="route" viewBox="0 0 24 24"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M5 7v9a3 3 0 0 0 3 3h9M17 3h4v4m-1-3L9 15"/></symbol>
+    <symbol id="volume" viewBox="0 0 24 24"><path d="M5 20V9m7 11V4m7 16v-7M2 20h20"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m8 4 12 8-12 8Z"/></symbol>
+  </defs></svg>
+  <header class="topbar"><h1>Трафик</h1><span class="top-divider"></span><span class="top-subtitle">Сетевой мониторинг</span><div class="top-actions"><span class="demo">Системный мониторинг</span></div></header>
+  <div class="workspace">
+    <nav class="rail" aria-label="Разделы трафика">
+      <a class="rail-item" href="./connections.html"><svg class="icon"><use href="#globe"/></svg>Соединения</a>
+      <a class="rail-item" href="./graphs.html"><svg class="icon"><use href="#activity"/></svg>График</a>
+      <a class="rail-item" href="./usage.html"><svg class="icon"><use href="#pie"/></svg>Использование</a>
+      <span class="rail-item active" aria-current="page"><svg class="icon"><use href="#bell"/></svg>Оповещения<span class="rail-badge" id="rail-badge"></span></span>
+      <span class="rail-bottom">SENTOR</span>
+    </nav>
+    <aside class="app-sidebar" aria-label="Фильтр по приложению">
+      <div class="app-search-wrap"><svg class="icon"><use href="#search"/></svg><input class="app-search" id="app-search" placeholder="Найти приложение…" aria-label="Поиск приложения"></div>
+      <div class="sidebar-caption">События за выбранный период</div><div class="app-list" id="app-list"></div>
+      <div class="sidebar-note"><b>Понятная причина, меньше шума</b><br>Повторные срабатывания одного правила объединяются. Пороги можно настроить под себя.</div>
+    </aside>
+    <main class="main">
+      <div class="main-scroll" id="main-scroll">
+        <div class="page-heading"><div><h2>Оповещения</h2><div class="heading-sub">Важные изменения сети и правила, которые их замечают</div></div><div class="heading-actions"><button class="button" id="mark-visible" aria-label="Прочитать все показанные события"><svg class="icon"><use href="#double-check"/></svg><span class="read-label">Прочитать показанные</span></button><button class="button primary" id="new-rule" aria-label="Создать правило"><svg class="icon"><use href="#plus"/></svg><span class="new-rule-label">Правило</span></button></div></div>
+        <div class="summary"><button class="summary-item" id="show-unread"><span class="summary-value" id="unread-value"></span><span><span class="summary-label">Новых событий</span><span class="summary-sub">Ещё не просмотрены</span></span></button><button class="summary-item attention" id="show-important"><span class="summary-value" id="important-value"></span><span><span class="summary-label">Важных</span><span class="summary-sub">По твоим правилам</span></span></button><button class="summary-item" id="show-rules"><span class="summary-value" id="rules-value"></span><span><span class="summary-label">Активных правил</span><span class="summary-sub" id="rules-sub"></span></span></button></div>
+        <div class="view-bar" role="tablist" aria-label="События и правила"><button class="view-tab" id="events-tab" role="tab" aria-selected="true" aria-controls="events-view">События<span class="tab-count" id="events-count"></span></button><button class="view-tab" id="rules-tab" role="tab" aria-selected="false" aria-controls="rules-view" tabindex="-1">Правила<span class="tab-count" id="rules-count"></span></button><span class="mode-note" id="mode-note"><i class="mode-dot"></i><span id="mode-text">Правила включены</span></span></div>
+        <div class="toolbar"><div class="search-wrap"><svg class="icon"><use href="#search"/></svg><input class="search" id="event-search" aria-label="Поиск событий и правил" placeholder="Приложение, адрес или правило…"></div><select id="period" aria-label="Период событий"><option value="today">Сегодня</option><option value="week">7 дней</option></select><select id="severity" aria-label="Важность события"><option value="all">Любая важность</option><option value="high">Важное</option><option value="warn">Внимание</option><option value="info">Сведения</option></select><select class="mobile-app" id="mobile-app" aria-label="Выбрать приложение"></select></div>
+        <div class="filter-line"><div class="segmented" id="status-filters" aria-label="Состояние события"><button data-status="all" aria-pressed="true">Все</button><button data-status="unread" aria-pressed="false">Новые</button><button data-status="important" aria-pressed="false">Важные</button><button data-status="snoozed" aria-pressed="false">Отложенные</button></div><span class="filter-chip" id="app-chip" hidden><span id="app-chip-name"></span><button class="icon-button" id="clear-app" aria-label="Все приложения"><svg class="icon"><use href="#close"/></svg></button></span><span class="filter-count" id="filter-count"></span></div>
+
+        <section id="events-view" role="tabpanel" aria-labelledby="events-tab"><div class="content-grid"><div class="feed" id="event-feed"></div><aside class="inspector" id="inspector" aria-label="Подробности события"><div class="inspector-top"><span>Подробности события</span><button class="icon-button detail-close" id="close-detail" aria-label="Закрыть подробности"><svg class="icon"><use href="#close"/></svg></button></div><div class="detail-content" id="event-detail"></div></aside></div></section>
+        <section id="rules-view" role="tabpanel" aria-labelledby="rules-tab" hidden><div class="rules-heading"><p>Выбирай, о чём сообщать. История остаётся при выключении правила.</p><button class="button" id="pause-rules"><svg class="icon"><use href="#pause"/></svg><span>Пауза всех правил</span></button></div><div class="pause-banner" id="pause-banner" hidden><svg class="icon"><use href="#pause"/></svg>Все правила на паузе. Сохранённые события доступны.</div><div class="rule-list" id="rule-list"></div><p class="rules-foot">«Проверить» показывает текущее измерение и условие правила. Повторы одного правила для приложения объединяются за заданный интервал.</p></section>
+      </div>
+      <footer class="statusbar"><span id="footer-status">12 декабря · 18:42 · системные данные</span><span class="status-extra">Важность задаётся в правиле</span><a href="./usage.html">Использование ↗</a></footer>
+    </main>
+  </div>
+  <div class="detail-backdrop" id="detail-backdrop" hidden></div>
+  <dialog id="rule-dialog" aria-labelledby="dialog-title">
+    <form id="rule-form"><div class="dialog-heading"><div><h3 id="dialog-title">Новое правило</h3><p>Когда сообщать и насколько это важно</p></div><button type="button" class="icon-button" id="close-rule-dialog" aria-label="Закрыть настройку правила"><svg class="icon"><use href="#close"/></svg></button></div>
+      <div class="form-body">
+        <label class="form-field">Название<input id="rule-name" required maxlength="80" placeholder="Например, большой расход Steam"></label>
+        <div class="form-grid"><label class="form-field">Событие<select id="rule-type"><option value="speed">Высокая скорость</option><option value="volume">Большой объём данных</option><option value="new">Новое приложение в сети</option><option value="route">Выбранный маршрут</option></select></label><label class="form-field">Приложение<select id="rule-app"></select></label></div>
+        <div class="condition-fields"><div class="form-grid" id="speed-fields"><label class="form-field">Загрузка выше, Мбит/с<input id="rule-speed" type="number" required min="0.1" max="100000" step="0.1" value="20"></label><label class="form-field">Держится, секунд<input id="rule-duration" type="number" required min="1" max="3600" step="1" value="30"></label></div><div class="form-grid" id="volume-fields" hidden><label class="form-field">Передано больше, ГБ<input id="rule-volume" type="number" min="0.01" max="10000" step="0.01" value="2"></label><label class="form-field">За время<select id="rule-window"><option value="hour">1 час</option><option value="day">1 день</option></select></label></div><p class="condition-explanation" id="new-explanation" hidden>Срабатывает, когда выбранное приложение впервые замечено в сети. Первое соединение и адрес сохраняются в событии.</p><p class="condition-explanation" id="route-explanation" hidden>Срабатывает при появлении соединения по выбранному маршруту. Выбери «Через VPN» или «Напрямую» ниже.</p></div>
+        <div class="form-grid"><label class="form-field">Маршрут<select id="rule-source"><option value="all">Любой</option><option value="vpn">Через VPN</option><option value="direct">Напрямую</option></select></label><label class="form-field">Важность<select id="rule-severity"><option value="info">Сведения</option><option value="warn" selected>Внимание</option><option value="high">Важное</option></select></label></div>
+        <label class="form-field">Объединять повторы за<select id="rule-cooldown"><option value="300">5 минут</option><option value="900">15 минут</option><option value="3600">1 час</option></select></label>
+        <div class="rule-preview"><strong>Как будет работать</strong><p id="rule-preview"></p></div>
+      </div><div class="dialog-actions"><span class="dialog-note">Изменения в Sentorе</span><button type="button" class="button" id="cancel-rule">Отмена</button><button type="submit" class="button primary">Сохранить правило</button></div>
+    </form>
+  </dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script src="./live.js"></script>
+<script src="./alerts.js"></script>
+</body>
+</html>

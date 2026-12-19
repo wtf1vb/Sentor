@@ -109,9 +109,8 @@ pub fn refresh_wininet() {
 // byedpi (YouTube-прокси «только youtube/googlevideo») полностью вырезан из
 // приложения: его PAC-сервер на 10809 больше никогда не поднимается, поэтому
 // наш старый URL в реестре — всегда мёртвый хвост. Константа и проверка
-// file:// нужны только для уборки таких хвостов при старте; свой PAC
-// приложение больше не ставит.
-const LEGACY_BYEDPI_PAC_URL: &str = "http://127.0.0.1:10809/proxy.pac";
+// file:// нужны только для уборки таких хвостов при старте.
+pub(crate) const LEGACY_BYEDPI_PAC_URL: &str = "http://127.0.0.1:10809/proxy.pac";
 
 // легаси file:// URL первых сборок byedpi — опознаём и снимаем так же
 fn legacy_byedpi_pac_url(tools: &Path, url: &str) -> bool {
@@ -219,6 +218,8 @@ fn ensure_backup_integrity(tools: &Path) -> bool {
 // clearSystemProxy вернул именно их, а не просто выключил прокси.
 // Возвращает false, если прокси включить не удалось (для логов вызывающего).
 pub fn set_system_proxy(tools: &Path, addr: &str) -> bool {
+    // A VPN must never back up or compete with the HTTPS monitor's temporary PAC.
+    let Some(_guard) = crate::httphttps::prepare_vpn_proxy() else { return false; };
     // битый бэкап чиним/отказываемся ДО включения — без валидного бэкапа
     // восстановить настройки пользователя после отключения было бы нечем
     if !ensure_backup_integrity(tools) {

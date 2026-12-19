@@ -32,3 +32,10 @@ warp-helper/test_*.conf
 
 # ===== локальные резервные копии (машино-специфичные) =====
 backups/
+
+# HTTPS engine is installed from a pinned official download; generated CA stays in LocalAppData.
+src-tauri/assets/https/mitmdump.exe
+**/sentor-https-state/
+**/mitmproxy-ca*.pem
+**/mitmproxy-ca*.p12
+**/mitmproxy-ca*.cer

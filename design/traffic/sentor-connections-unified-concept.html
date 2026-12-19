@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="ru" data-theme="dark" data-density="compact">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Sentor — Соединения · объединённый макет</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1118; --panel: #111720; --raised: #19222f;
+      --text: #e5ebf4; --muted: #8492a7; --subtle: #56657b;
+      --line: #253143; --soft-line: #1a2432; --accent: #73a7ff;
+      --green: #68d6ab; --orange: #f0bd76; --red: #f18e95;
+      --hover: #182434; --selected: #1b304a; --input: #141d29;
+      --row-height: 34px; --request-height: 27px; --table-font: 11px;
+    }
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #f1f4f9; --panel: #ffffff; --raised: #e8eef7;
+      --text: #243248; --muted: #627187; --subtle: #8491a2;
+      --line: #ced8e6; --soft-line: #e4eaf2; --accent: #286bcc;
+      --green: #18815b; --orange: #a56919; --red: #c54556;
+      --hover: #ecf2fa; --selected: #e0ecfd; --input: #edf2f8;
+    }
+    [data-density="comfortable"] { --row-height: 44px; --request-height: 35px; --table-font: 12px; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; height: 100dvh; min-height: 480px; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); color: var(--text); font: 13px/1.4 "Segoe UI", system-ui, sans-serif; }
+    body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: radial-gradient(ellipse at 8% 0%, #3379c51c, transparent 45%), radial-gradient(ellipse at 55% -20%, #17ac8a15, transparent 48%), radial-gradient(ellipse at 100% 0%, #a85af61a, transparent 50%); }
+    button, input, select { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    button, input, select { -webkit-tap-highlight-color: transparent; }
+    button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    button:disabled { opacity: .4; cursor: default; }
+    svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
+    .topbar { display: flex; align-items: center; padding: 19px 24px 10px; gap: 14px; }
+    h1 { margin: 0; font-size: 23px; line-height: 1.2; font-weight: 700; letter-spacing: -.6px; }
+    .top-divider { width: 1px; height: 17px; background: var(--line); }
+    .top-subtitle { color: var(--muted); font-size: 12px; }
+    .top-actions { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+    .demo { color: var(--muted); font-size: 11px; display: flex; align-items: center; gap: 6px; }
+    .demo::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--orange); }
+    .button { border: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 65%, transparent); border-radius: 6px; padding: 6px 10px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-size: 11px; white-space: nowrap; }
+    .button:hover { background: var(--hover); border-color: var(--subtle); }
+    .button svg { width: 13px; height: 13px; }
+    .stats { display: flex; gap: 31px; align-items: center; padding: 13px 24px 17px; }
+    .stat-label { display: block; color: var(--muted); font-size: 9px; letter-spacing: .8px; text-transform: uppercase; margin-bottom: 4px; }
+    .stat-value { font: 600 17px/1.2 Consolas, "Cascadia Mono", monospace; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
+    .down, .green { color: var(--green); } .up { color: var(--accent); }
+    .stat-value small { font: 10px "Segoe UI", sans-serif; color: var(--muted); margin-left: 5px; }
+    .source { margin-left: auto; display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 10px; border: 1px solid var(--line); border-radius: 20px; padding: 5px 10px; }
+    .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--green); flex: none; }
+    .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 85px 213px minmax(0, 1fr); border-top: 1px solid var(--line); margin: 0 16px 15px; border-bottom: 1px solid var(--line); }
+    .rail { background: color-mix(in srgb, var(--panel) 60%, transparent); border-right: 1px solid var(--line); padding: 12px 6px; display: flex; flex-direction: column; gap: 7px; }
+    .rail-item { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 5px; min-height: 53px; border: 0; background: transparent; border-radius: 7px; color: var(--muted); font-size: 9px; line-height: 1.2; position: relative; }
+    .rail-item svg { width: 19px; height: 19px; }
+    .rail-item.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 11%, transparent); }
+    .rail-item.active::before { content: ""; position: absolute; left: -6px; height: 24px; width: 2px; border-radius: 2px; background: var(--accent); }
+    .rail-bottom { margin-top: auto; color: var(--subtle); font-size: 9px; text-align: center; letter-spacing: 1.3px; }
+    .app-sidebar { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+    .app-search-wrap { padding: 13px 11px 10px; position: relative; }
+    .app-search-wrap svg { position: absolute; left: 21px; top: 23px; width: 13px; height: 13px; color: var(--muted); }
+    .app-search { width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px 7px 28px; color: var(--text); background: var(--input); font-size: 10.5px; }
+    input::placeholder { color: var(--muted); opacity: .8; }
+    .app-list { padding: 0 7px; overflow: auto; flex: 1; }
+    .app-row { width: 100%; display: flex; align-items: center; gap: 9px; border: 1px solid transparent; background: transparent; text-align: left; padding: 9px 7px; border-radius: 7px; margin-bottom: 3px; }
+    .app-row:hover { background: var(--hover); }
+    .app-row.active { border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+    .app-icon { width: 29px; height: 29px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; flex: none; font-size: 13px; font-weight: 700; color: #e6efff; border: 1px solid #ffffff12; }
+    .icon-all { background: #243751; color: #a9c9fb; }
+    .icon-edge { background: conic-gradient(from 210deg, #0769bf, #14b8ba, #3ecf9a, #0f9bcc, #0769bf); color: white; font-size: 23px; border-radius: 50%; font-style: italic; }
+    .icon-code { background: #25273a; color: #b8b8fd; }
+    .icon-ayu { background: #322644; color: #d7b7fe; }
+    .icon-steam { background: linear-gradient(145deg, #15273e, #2278a1); }
+    .icon-system { background: #1e3446; color: #9bd5ee; }
+    .icon-sentor { background: #1c3833; color: #73d2af; }
+    .app-copy { flex: 1; min-width: 0; }
+    .app-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 600; }
+    .app-meta { display: block; color: var(--muted); font-size: 9.5px; margin-top: 2px; }
+    .app-count { font: 10px/1.4 Consolas, monospace; color: var(--muted); }
+    .sidebar-note { margin: 14px 13px 16px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 10px; color: var(--muted); line-height: 1.65; }
+    .sidebar-note b { color: var(--text); font-weight: 500; }
+    .sidebar-note svg { width: 12px; height: 12px; vertical-align: -2px; color: var(--accent); }
+    .content { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+    .content-heading { display: flex; align-items: center; gap: 12px; padding: 15px 17px 11px; }
+    .heading-line { display: flex; align-items: baseline; gap: 10px; }
+    h2 { font-size: 17px; font-weight: 650; line-height: 1.3; margin: 0; letter-spacing: -.3px; }
+    .heading-app { color: var(--muted); font-size: 11px; }
+    .heading-sub { font-size: 10.5px; color: var(--muted); margin-top: 4px; }
+    .capture-state { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; color: var(--green); font-size: 10px; white-space: nowrap; }
+    .capture-state.paused { color: var(--orange); }
+    .capture-state.paused .dot { background: var(--orange); }
+    .scopebar { display: flex; align-items: center; gap: 6px; padding: 0 17px 11px; flex-wrap: wrap; }
+    .scope { display: inline-flex; align-items: center; gap: 7px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); padding: 5px 8px; font-size: 10.5px; }
+    .scope:hover { background: var(--hover); }
+    .scope[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 10%, transparent); border-color: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--accent); }
+    .scope-count { font: 10px Consolas, monospace; opacity: .8; }
+    .scope[data-scope="errors"] .scope-count { color: var(--red); }
+    .scope-hint { color: var(--subtle); font-size: 10px; margin-left: auto; }
+    .toolbar { display: flex; gap: 7px; align-items: center; padding: 0 17px 12px; flex-wrap: wrap; }
+    .request-search { display: flex; gap: 7px; align-items: center; background: var(--input); border: 1px solid var(--line); border-radius: 6px; min-width: 205px; flex: 1; max-width: 430px; padding: 0 9px; height: 30px; }
+    .request-search svg { color: var(--muted); width: 13px; height: 13px; }
+    .request-search input { padding: 5px 0; width: 100%; min-width: 0; color: var(--text); border: 0; background: transparent; font-size: 11px; outline: none; }
+    .request-search:focus-within { border-color: var(--accent); }
+    .request-search kbd { color: var(--subtle); border: 1px solid var(--line); padding: 0 4px; border-radius: 3px; font: 10px/1.5 Consolas, monospace; }
+    .toolbar select { height: 30px; background: var(--input); border: 1px solid var(--line); border-radius: 6px; font-size: 10.5px; padding: 4px 23px 4px 8px; color: var(--text); cursor: pointer; }
+    .toolbar .button { height: 30px; }
+    .toolbar-spacer { flex: 1; }
+    .icon-button { padding: 6px 8px; }
+    .density-control { display: flex; border: 1px solid var(--line); border-radius: 6px; padding: 2px; height: 30px; gap: 2px; }
+    .density-control button { background: transparent; border: 0; padding: 3px 7px; border-radius: 3px; color: var(--muted); font-size: 10px; }
+    .density-control button[aria-pressed="true"] { background: var(--raised); color: var(--text); }
+    .table-scroll { flex: 1; min-height: 100px; overflow: auto; border-top: 1px solid var(--line); position: relative; background: color-mix(in srgb, var(--panel) 30%, transparent); scrollbar-color: var(--line) transparent; scrollbar-width: thin; }
+    table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: var(--table-font); }
+    .connections-table { min-width: 1110px; }
+    col.expand { width: 30px; } col.application { width: 117px; } col.destination { width: auto; }
+    col.remote { width: 141px; } col.protocol { width: 79px; } col.state { width: 106px; }
+    col.count { width: 67px; } col.traffic { width: 126px; } col.speed { width: 80px; }
+    col.duration { width: 73px; } col.route { width: 81px; }
+    th { height: 30px; background: var(--raised); border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); color: var(--muted); padding: 0; text-align: left; font-size: 10px; font-weight: 500; }
+    .connections-table > thead > tr > th { position: sticky; top: 0; z-index: 3; }
+    th:last-child { border-right: 0; }
+    th button { display: flex; align-items: center; justify-content: space-between; gap: 3px; width: 100%; height: 30px; background: transparent; border: 0; text-align: left; padding: 0 8px; color: inherit; font: inherit; }
+    th button:hover { background: var(--hover); color: var(--text); }
+    th[aria-sort] { color: var(--text); }
+    .sort-arrow { color: var(--accent); font-size: 10px; }
+    td { height: var(--row-height); padding: 0 8px; border-bottom: 1px solid var(--soft-line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+    .connection-row { cursor: pointer; }
+    .connection-row:hover, .request-row:hover { background: var(--hover); }
+    .connection-row.expanded { background: color-mix(in srgb, var(--raised) 70%, transparent); }
+    .connection-row.selected, .request-row.selected { background: var(--selected); }
+    .connection-row.selected > td:first-child { box-shadow: inset 2px 0 var(--accent); }
+    .connection-row > td:first-child { padding: 0 2px 0 4px; }
+    .expand-button { width: 23px; height: 26px; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: 0; border-radius: 4px; color: var(--muted); padding: 0; }
+    .expand-button:hover { color: var(--accent); background: var(--hover); }
+    .expand-button svg { width: 12px; height: 12px; transition: transform .15s; }
+    .expand-button[aria-expanded="true"] { color: var(--accent); }
+    .expand-button[aria-expanded="true"] svg { transform: rotate(90deg); }
+    .leaf { display: inline-block; width: 4px; height: 4px; border-radius: 50%; background: var(--subtle); margin-left: 10px; }
+    .app-cell { font-size: 10.5px; }
+    .app-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; margin-right: 6px; background: var(--subtle); vertical-align: 1px; }
+    .app-dot.edge { background: #2cc8b2; } .app-dot.code { background: #a9a1f5; } .app-dot.ayu { background: #c48cf0; } .app-dot.steam { background: #67b8ef; } .app-dot.sentor { background: #73d2af; }
+    .host-cell { font-weight: 500; }
+    .host-name { display: block; overflow: hidden; text-overflow: ellipsis; }
+    .host-remote { display: none; color: var(--muted); font: 9px/1.4 Consolas, monospace; }
+    .remote-cell { color: var(--muted); font: 10px Consolas, monospace; }
+    .protocol-badge { display: inline-flex; border: 1px solid var(--line); color: var(--muted); background: color-mix(in srgb, var(--raised) 60%, transparent); padding: 2px 4px; border-radius: 4px; font: 9px Consolas, monospace; }
+    .protocol-badge.secure { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 24%, var(--line)); }
+    .state-cell { font-size: 10px; color: var(--muted); }
+    .state-cell .dot { width: 5px; height: 5px; margin-right: 5px; }
+    .state-cell.closed .dot { background: var(--subtle); }
+    .count-button { min-width: 29px; padding: 2px 5px; color: var(--accent); font: 10px Consolas, monospace; border-radius: 4px; border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line)); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+    .count-button:hover { background: var(--selected); }
+    .error-dot { display: inline-block; width: 4px; height: 4px; border-radius: 50%; background: var(--red); margin: 0 0 2px 4px; }
+    .muted { color: var(--muted); } .subtle { color: var(--subtle); }
+    .number { text-align: right; font-family: Consolas, "Cascadia Mono", monospace; font-variant-numeric: tabular-nums; font-size: 10.5px; }
+    .traffic-cell { display: flex; justify-content: flex-end; gap: 7px; align-items: center; height: var(--row-height); }
+    .traffic-cell .up { color: var(--muted); }
+    .route-badge { color: var(--green); font-size: 9.5px; }
+    .route-badge.direct { color: var(--muted); }
+    .nested-row > td { padding: 0 12px 11px 29px; background: color-mix(in srgb, var(--panel) 80%, var(--bg)); height: auto; overflow: visible; }
+    .request-group { border: 1px solid var(--line); border-left: 2px solid color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: 0 0 6px 6px; overflow: hidden; }
+    .group-heading { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: color-mix(in srgb, var(--accent) 4%, var(--panel)); color: var(--muted); font-size: 10px; }
+    .group-heading svg { width: 13px; height: 13px; color: var(--accent); }
+    .group-heading b { color: var(--text); font-weight: 500; }
+    .group-heading .group-end { margin-left: auto; color: var(--subtle); }
+    .request-table th { font-size: 9px; padding: 0 8px; height: 25px; background: color-mix(in srgb, var(--raised) 65%, var(--panel)); }
+    .request-table td { height: var(--request-height); font-size: 10.5px; }
+    .request-table col.offset { width: 65px; } .request-table col.request-duration { width: 66px; }
+    .request-table col.method { width: 61px; } .request-table col.version { width: 72px; }
+    .request-table col.url { width: auto; } .request-table col.status { width: 57px; }
+    .request-table col.type { width: 132px; } .request-table col.size { width: 69px; } .request-table col.request-speed { width: 67px; }
+    .request-row { cursor: pointer; }
+    .request-row:last-child td { border-bottom: 0; }
+    .method-cell { font: 600 9.5px Consolas, monospace !important; }
+    .method-cell.post, .method-cell.put { color: var(--orange); }
+    .method-cell.delete { color: var(--red); }
+    .version-cell { color: var(--muted); font-size: 9px !important; }
+    .url-cell { color: var(--accent); }
+    .url-inner { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .url-text { overflow: hidden; text-overflow: ellipsis; }
+    .scheme { color: color-mix(in srgb, var(--accent) 55%, var(--muted)); }
+    .ws-badge { border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; color: var(--muted); font: 9px/1.5 Consolas, monospace; flex: none; }
+    .status-cell { font: 600 10px Consolas, monospace !important; color: var(--green); }
+    .status-cell.informational { color: var(--accent); } .status-cell.redirect { color: var(--orange); } .status-cell.error { color: var(--red); }
+    .type-cell { color: var(--muted); font-size: 10px !important; }
+    .group-foot { padding: 5px 10px; border-top: 1px solid var(--soft-line); color: var(--subtle); font-size: 9px; }
+    .empty { color: var(--muted); text-align: center; padding: 40px 12px; font-size: 11px; }
+    .empty strong { display: block; color: var(--text); font-weight: 500; margin-bottom: 6px; }
+    .table-hint { padding: 21px 20px; text-align: center; color: var(--subtle); font-size: 10.5px; }
+    .table-hint svg { width: 12px; height: 12px; vertical-align: -2px; color: var(--accent); margin-right: 5px; }
+    .detail { flex: 0 0 auto; border-top: 1px solid var(--line); background: var(--panel); max-height: 37%; overflow: auto; }
+    .detail-top { display: flex; gap: 9px; align-items: center; padding: 9px 14px; border-bottom: 1px solid var(--soft-line); }
+    .detail-kind { font-size: 9px; letter-spacing: .6px; color: var(--muted); white-space: nowrap; }
+    .detail-url { font: 11px/1.5 Consolas, monospace; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .close-detail { margin-left: auto; background: transparent; border: 0; color: var(--muted); display: flex; padding: 3px; }
+    .detail-body { display: grid; grid-template-columns: 1.05fr 1fr 1fr; gap: 23px; padding: 12px 16px 15px; }
+    .detail-label { font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: .7px; margin-bottom: 8px; }
+    .detail-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 10.5px; margin: 0; }
+    .detail-facts dt { color: var(--muted); } .detail-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .headers { margin: 0; white-space: pre-wrap; word-break: break-word; font: 10px/1.7 Consolas, monospace; color: var(--muted); }
+    .detail-copy { font-size: 10.5px; color: var(--muted); line-height: 1.7; margin: 0 0 10px; }
+    .detail-copy b { color: var(--text); font-weight: 500; }
+    .timing { display: flex; gap: 2px; height: 5px; border-radius: 2px; overflow: hidden; margin: 12px 0 7px; background: var(--raised); }
+    .timing span:nth-child(1) { width: 8%; background: #a28cdb; } .timing span:nth-child(2) { width: 14%; background: #77a6e4; } .timing span:nth-child(3) { width: 65%; background: #e1b46e; } .timing span:nth-child(4) { width: 13%; background: #68bc9d; }
+    .timing-legend { color: var(--muted); font-size: 9px; display: flex; justify-content: space-between; }
+    .statusbar { display: flex; align-items: center; gap: 13px; min-height: 31px; padding: 6px 13px; border-top: 1px solid var(--line); font-size: 10px; color: var(--muted); }
+    .statusbar b { color: var(--text); font-weight: 500; } .statusbar .right { margin-left: auto; color: var(--subtle); }
+    .clear-filter { border: 0; background: transparent; color: var(--accent); padding: 0; font-size: 10px; }
+    @media (min-width: 1650px) { col.application { width: 127px; } col.remote { width: 148px; } col.state { width: 116px; } }
+    @media (max-width: 1400px) {
+      .connections-table { min-width: 680px; }
+      .connections-table > colgroup > col.expand { width: 27px; }
+      .connections-table > colgroup > col.application { width: 101px; }
+      .connections-table > colgroup > col.protocol { width: 70px; }
+      .connections-table > colgroup > col.state { width: 99px; }
+      .connections-table > colgroup > col.count { width: 53px; }
+      .connections-table > colgroup > col.traffic { width: 107px; }
+      .connections-table > colgroup > col.speed { width: 65px; }
+      .connections-table > colgroup > col.remote, .connections-table > colgroup > col.duration, .connections-table > colgroup > col.route,
+      .connections-table > thead > tr > th:nth-child(4), .connections-table > thead > tr > th:nth-child(10), .connections-table > thead > tr > th:nth-child(11),
+      .connection-row > td:nth-child(4), .connection-row > td:nth-child(10), .connection-row > td:nth-child(11) { display: none; }
+      .host-remote { display: block; }
+      .host-cell { padding-top: 3px; padding-bottom: 3px; }
+      .request-table col.version, .request-table col.type, .request-table col.request-speed,
+      .request-table tr > :nth-child(4), .request-table tr > :nth-child(7), .request-table tr > :nth-child(9) { display: none; }
+      .request-table col.offset { width: 58px; } .request-table col.request-duration { width: 60px; }
+      .request-table col.method { width: 55px; } .request-table col.status { width: 53px; } .request-table col.size { width: 64px; }
+    }
+    @media (max-width: 1250px) {
+      .workspace { grid-template-columns: 77px 192px minmax(0, 1fr); margin: 0 10px 10px; }
+      .content-heading, .toolbar, .scopebar { padding-left: 12px; padding-right: 12px; }
+      .scope-hint, .toolbar-spacer { display: none; }
+      .request-search { max-width: none; }
+      .density-control { margin-left: auto; }
+      .detail-body { gap: 16px; }
+    }
+    @media (max-width: 950px) {
+      .workspace { grid-template-columns: 69px 173px minmax(0, 1fr); }
+      .rail-item { font-size: 8px; }
+      .stats { gap: 23px; padding-left: 20px; padding-right: 20px; }
+      .source, .density-control { display: none; }
+      .toolbar .request-search { flex-basis: 100%; }
+      .toolbar .button#expand-all { margin-left: auto; }
+      .detail-body { grid-template-columns: 1fr 1fr; }
+      .timing-section { display: none; }
+      .statusbar .right { display: none; }
+    }
+    @media (max-width: 700px) {
+      .workspace { grid-template-columns: 60px minmax(0, 1fr); margin: 0 7px 7px; }
+      .app-sidebar { display: none; }
+      .rail { padding-left: 3px; padding-right: 3px; }
+      .rail-item { font-size: 7.5px; }
+      .rail-item.active::before { left: -3px; }
+      .topbar { padding: 15px 14px 7px; }
+      h1 { font-size: 20px; }
+      .top-subtitle, .top-divider, .demo { display: none; }
+      .stats { gap: 19px; padding: 10px 14px 14px; flex-wrap: wrap; }
+      .stat-value { font-size: 14px; } .stat-label { font-size: 8px; }
+      .stats .session-stat { display: none; }
+      .content-heading { padding: 12px 10px 10px; }
+      .heading-app { display: none; } .heading-sub { font-size: 9.5px; }
+      .capture-state { font-size: 9px; }
+      .scopebar { padding: 0 8px 9px; gap: 1px; }
+      .scope { font-size: 9px; padding: 5px 6px; gap: 5px; }
+      .toolbar { padding: 0 10px 10px; gap: 5px; }
+      .toolbar select { font-size: 10px; max-width: 137px; }
+      #expand-all span { display: none; }
+      .detail-body { grid-template-columns: 1fr; }
+      .headers-section { display: none; }
+      .statusbar { gap: 8px; flex-wrap: wrap; font-size: 9px; }
+    }
+    @media (prefers-reduced-motion: reduce) { .expand-button svg { transition: none; } }
+  </style>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true"><defs>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></symbol>
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="pie" viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11H10ZM14 2v8h8a9 9 0 0 0-8-8Z"/></symbol>
+    <symbol id="bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></symbol>
+    <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M4 8a9 9 0 1 1-1 7M3 3v6h6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="expand-icon" viewBox="0 0 24 24"><path d="m8 8 4-4 4 4M8 16l4 4 4-4M4 12h16"/></symbol>
+    <symbol id="link" viewBox="0 0 24 24"><path d="m10 13 4-4M8 15l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 3 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" transform="translate(1 1)"/></symbol>
+  </defs></svg>
+
+  <header class="topbar">
+    <h1>Трафик</h1><span class="top-divider"></span><span class="top-subtitle">Сетевой мониторинг</span>
+    <div class="top-actions"><span class="demo">HTML-макет · демоданные</span><button class="button" id="theme-toggle" aria-label="Переключить тему"><svg><use href="#sun"/></svg><span>Светлая</span></button></div>
+  </header>
+  <div class="stats" aria-label="Пример статистики трафика">
+    <div><span class="stat-label">Система · входящий</span><span class="stat-value"><span class="down">↓</span> 0.8 Мбит/с</span></div>
+    <div><span class="stat-label">Система · исходящий</span><span class="stat-value"><span class="up">↑</span> 0.1 Мбит/с</span></div>
+    <div><span class="stat-label">Соединения</span><span class="stat-value" id="stat-connections"></span></div>
+    <div><span class="stat-label">HTTP-запросы</span><span class="stat-value" id="stat-requests"></span></div>
+    <div class="session-stat"><span class="stat-label">За сессию</span><span class="stat-value">↓ 815 МБ <small>↑ 154 МБ</small></span></div>
+    <span class="source"><i class="dot"></i>Вся система · TCP + UDP</span>
+  </div>
+
+  <div class="workspace">
+    <nav class="rail" aria-label="Разделы трафика">
+      <button class="rail-item active" id="connections-nav" aria-current="page" title="Общий раздел соединений и HTTP-запросов"><svg><use href="#globe"/></svg>Соединения</button>
+      <div class="rail-item"><svg><use href="#activity"/></svg>График</div>
+      <div class="rail-item"><svg><use href="#pie"/></svg>Использование</div>
+      <div class="rail-item"><svg><use href="#bell"/></svg>Оповещения</div>
+      <span class="rail-bottom">SENTOR</span>
+    </nav>
+    <aside class="app-sidebar" aria-label="Приложения">
+      <div class="app-search-wrap"><svg><use href="#search"/></svg><input class="app-search" id="app-search" aria-label="Поиск приложения" placeholder="Найти приложение…"></div>
+      <div class="app-list" id="app-list"></div>
+      <div class="sidebar-note"><b>Одно соединение — вся цепочка</b><br>Сетевой адрес, трафик и связанные HTTP-запросы вместе.<br><br><svg><use href="#chevron"/></svg> Раскрой строку, чтобы увидеть запросы этого соединения.</div>
+    </aside>
+    <main class="content">
+      <div class="content-heading">
+        <div><div class="heading-line"><h2>Соединения</h2><span class="heading-app" id="view-app">Все приложения</span></div><div class="heading-sub">Соединения и их HTTP-запросы в одной таблице</div></div>
+        <span class="capture-state" id="capture-state"><i class="dot"></i><span>Демоданные</span></span>
+      </div>
+      <div class="scopebar" aria-label="Фильтры соединений">
+        <button class="scope" data-scope="all" aria-pressed="true">Все соединения <span class="scope-count" id="count-all"></span></button>
+        <button class="scope" data-scope="http" aria-pressed="false">С HTTP <span class="scope-count" id="count-http"></span></button>
+        <button class="scope" data-scope="other" aria-pressed="false">Без HTTP <span class="scope-count" id="count-other"></span></button>
+        <button class="scope" data-scope="errors" aria-pressed="false">Ошибки HTTP <span class="scope-count" id="count-errors"></span></button>
+        <span class="scope-hint">Соединение → HTTP-запрос → подробности</span>
+      </div>
+      <div class="toolbar">
+        <label class="request-search"><svg><use href="#search"/></svg><input id="request-search" aria-label="Поиск по приложению, домену, IP или URL" placeholder="Приложение, домен, IP или URL…"><kbd>/</kbd></label>
+        <select id="method-filter" aria-label="Фильтр по HTTP-методу"><option value="all">Все HTTP-методы</option><option>GET</option><option>POST</option><option>PUT</option><option>DELETE</option><option>OPTIONS</option></select>
+        <select id="status-filter" aria-label="Фильтр по HTTP-статусу"><option value="all">Все HTTP-статусы</option><option value="2">2xx · Успешные</option><option value="3">3xx · Перенаправления</option><option value="4">4xx · Ошибки клиента</option><option value="5">5xx · Ошибки сервера</option><option value="1">101 · WebSocket</option></select>
+        <span class="toolbar-spacer"></span>
+        <button class="button" id="expand-all" aria-pressed="false" title="Развернуть HTTP-запросы всех видимых соединений"><svg><use href="#expand-icon"/></svg><span>Развернуть</span></button>
+        <div class="density-control" aria-label="Плотность строк"><button data-density="compact" aria-pressed="true">Компактно</button><button data-density="comfortable" aria-pressed="false">Обычно</button></div>
+        <button class="button icon-button" id="pause-toggle" aria-pressed="false" aria-label="Приостановить просмотр демоданных" title="Пауза — пример состояния"><svg><use href="#pause"/></svg></button>
+        <button class="button icon-button" id="reset" aria-label="Восстановить исходный вид" title="Сбросить фильтры и восстановить вид"><svg><use href="#reset-icon"/></svg></button>
+      </div>
+      <div class="table-scroll" id="table-scroll" tabindex="0" aria-label="Соединения и вложенные HTTP-запросы. Доступна горизонтальная прокрутка.">
+        <table class="connections-table" aria-label="Объединённая таблица соединений">
+          <colgroup><col class="expand"><col class="application"><col class="destination"><col class="remote"><col class="protocol"><col class="state"><col class="count"><col class="traffic"><col class="speed"><col class="duration"><col class="route"></colgroup>
+          <thead><tr>
+            <th aria-label="Раскрытие HTTP-запросов"></th>
+            <th data-key="app"><button>Приложение<span class="sort-arrow"></span></button></th>
+            <th data-key="domain"><button>Домен / назначение<span class="sort-arrow"></span></button></th>
+            <th data-key="remote"><button>IP:порт<span class="sort-arrow"></span></button></th>
+            <th data-key="protocol"><button>Протокол<span class="sort-arrow"></span></button></th>
+            <th data-key="state"><button>Состояние<span class="sort-arrow"></span></button></th>
+            <th data-key="count" aria-sort="descending"><button title="Количество HTTP-запросов внутри соединения">HTTP<span class="sort-arrow">↓</span></button></th>
+            <th data-key="down"><button title="Объём данных соединения, КБ">КБ ↓ / ↑<span class="sort-arrow"></span></button></th>
+            <th data-key="speed"><button title="Скорость соединения, КБ/с">КБ/с<span class="sort-arrow"></span></button></th>
+            <th data-key="duration"><button title="Время жизни соединения, секунды">Время, с<span class="sort-arrow"></span></button></th>
+            <th data-key="route"><button>Маршрут<span class="sort-arrow"></span></button></th>
+          </tr></thead>
+          <tbody id="connections"></tbody>
+        </table>
+        <div class="empty" id="empty" hidden><strong>Соединения не найдены</strong>Попробуй другой запрос или <button class="clear-filter" id="empty-reset">сбрось фильтры</button>.</div>
+        <div class="table-hint" id="table-hint"><svg><use href="#chevron"/></svg>Двойной клик по группе раскрывает запросы · Один клик — подробности</div>
+      </div>
+      <section class="detail" id="detail" hidden aria-label="Подробности выбранной записи">
+        <div class="detail-top"><span class="detail-kind" id="detail-kind"></span><span class="detail-url" id="detail-url"></span><button class="close-detail" id="close-detail" aria-label="Закрыть подробности"><svg><use href="#close"/></svg></button></div>
+        <div class="detail-body" id="detail-body"></div>
+      </section>
+      <footer class="statusbar" aria-live="polite"><span id="row-count"></span><span id="request-count"></span><span id="totals"></span><button class="clear-filter" id="clear-filters" hidden>Сбросить фильтры</button><span class="right">Демоданные · Esc — закрыть подробности</span></footer>
+    </main>
+  </div>
+
+  <script>
+    'use strict';
+    // Автономный макет: вымышленные соединения и связи с HTTP, без сетевых вызовов.
+    // TEST-NET-адреса здесь иллюстративные, они не получены из работающего Sentor.
+    const apps = [
+      { id: 'all', name: 'Все приложения', subtitle: 'Соединения · HTTP · UDP', icon: 'all', pid: 0 },
+      { id: 'edge', name: 'msedge.exe', subtitle: 'Microsoft Edge', icon: 'edge', pid: 12480 },
+      { id: 'code', name: 'ZCode.exe', subtitle: 'ZCode', icon: 'code', pid: 8632 },
+      { id: 'ayu', name: 'AyuGram.exe', subtitle: 'AyuGram Desktop', icon: 'ayu', pid: 5740 },
+      { id: 'steam', name: 'steam.exe', subtitle: 'Steam Client', icon: 'steam', pid: 9716 },
+      { id: 'system', name: 'svchost.exe', subtitle: 'Службы Windows', icon: 'system', pid: 2104 },
+      { id: 'sentor', name: 'opencode-cli.exe', subtitle: 'OpenCode', icon: 'sentor', pid: 14236 }
+    ];
+    const raw = [
+      [0, .026, 'GET', 'HTTP/1.1', 'https://alive.github.com/_sockets/u/204905542/ws?session=preview', 101, 'websocket', .053, 'edge', 2],
+      [2.114, .008, 'POST', 'HTTP/2', 'https://github.com/_alive', 200, 'text/plain; charset=utf-8', .208, 'edge'],
+      [3.326, 1440.286, 'GET', 'HTTP/1.1', 'https://alive.github.com/_sockets/u/204905542/ws?session=active', 101, 'websocket', .688, 'edge', 50],
+      [3.527, .117, 'POST', 'HTTP/2', 'https://www.youtube.com/api/stats/qoe?fmt=397&afmt=251&cpn=preview', 204, 'text/html; charset=utf-8', .184, 'edge'],
+      [29.254, .091, 'POST', 'HTTP/2', 'https://www.youtube.com/api/stats/watchtime?ns=yt&el=detailpage', 204, 'text/html; charset=utf-8', .184, 'edge'],
+      [33.252, .097, 'POST', 'HTTP/2', 'https://www.youtube.com/api/stats/qoe?fmt=397&afmt=251&event=heartbeat', 204, 'text/html; charset=utf-8', .184, 'edge'],
+      [53.742, .468, 'GET', 'HTTP/1.1', 'https://zcode.z.ai/api/v1/releases/electron/manifest?platform=win32', 200, 'application/json; charset=utf-8', 3.012, 'code'],
+      [54.284, 1.897, 'POST', 'HTTP/1.1', 'https://zcode.z.ai/api/v1/event/report', 200, 'application/json; charset=utf-8', 1.462, 'code'],
+      [56.194, .490, 'POST', 'HTTP/1.1', 'https://zcode.z.ai/api/v1/event/report', 200, 'application/json; charset=utf-8', 1.459, 'code'],
+      [57.146, 2.322, 'POST', 'HTTP/1.1', 'https://zcode.z.ai/api/v1/event/report', 200, 'application/json; charset=utf-8', 1.484, 'code'],
+      [59.481, 1.741, 'POST', 'HTTP/1.1', 'https://zcode.z.ai/api/v1/event/report', 200, 'application/json; charset=utf-8', 1.466, 'code'],
+      [61.323, .284, 'POST', 'HTTP/1.1', 'http://149.154.167.222:80/api', 200, 'application/octet-stream', .477, 'ayu'],
+      [61.458, .171, 'POST', 'HTTP/2', 'https://www.youtube.com/api/stats/watchtime?ns=yt&el=detailpage&seq=2', 204, 'text/html; charset=utf-8', .184, 'edge'],
+      [61.461, .169, 'POST', 'HTTP/2', 'https://www.youtube.com/api/stats/qoe?fmt=397&afmt=251&seq=2', 204, 'text/html; charset=utf-8', .184, 'edge'],
+      [61.487, .634, 'POST', 'HTTP/2', 'https://www.youtube.com/youtubei/v1/get_watch?prettyPrint=false', 200, 'application/json; charset=utf-8', 106.829, 'edge'],
+      [62.008, .052, 'GET', 'HTTP/2', 'https://i.ytimg.com/vi/jfKfPfyJRdk/hqdefault.jpg', 200, 'image/jpeg', 32.418, 'edge'],
+      [62.152, .126, 'GET', 'HTTP/2', 'https://cdn.cloudflare.steamstatic.com/store/home/header.jpg', 200, 'image/jpeg', 84.261, 'steam'],
+      [62.871, .083, 'GET', 'HTTP/2', 'https://store.steampowered.com/api/appdetails?appids=570', 200, 'application/json; charset=utf-8', 12.542, 'steam'],
+      [63.205, .041, 'GET', 'HTTP/2', 'https://www.github.com/notifications', 301, 'text/html; charset=utf-8', .172, 'edge'],
+      [63.312, .194, 'GET', 'HTTP/2', 'https://github.com/notifications', 200, 'text/html; charset=utf-8', 48.372, 'edge'],
+      [64.026, .321, 'POST', 'HTTP/2', 'https://api.github.com/graphql', 200, 'application/json; charset=utf-8', 6.438, 'sentor'],
+      [64.528, .074, 'GET', 'HTTP/1.1', 'http://www.msftconnecttest.com/connecttest.txt', 200, 'text/plain', .022, 'system'],
+      [65.147, .206, 'GET', 'HTTP/2', 'https://zcode.z.ai/api/v1/releases/preview', 404, 'application/json; charset=utf-8', .384, 'code'],
+      [66.013, .732, 'POST', 'HTTP/2', 'https://api.github.com/graphql', 503, 'application/json; charset=utf-8', .218, 'sentor'],
+      [66.901, .068, 'OPTIONS', 'HTTP/2', 'https://zcode.z.ai/api/v1/event/report', 204, 'text/plain', .116, 'code'],
+      [67.123, .183, 'PUT', 'HTTP/2', 'https://zcode.z.ai/api/v1/preferences', 200, 'application/json; charset=utf-8', .864, 'code']
+    ];
+    const $ = id => document.getElementById(id);
+    const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const number = (value, digits = 2) => value.toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    const requestNoun = value => value % 100 >= 11 && value % 100 <= 14 ? 'HTTP-запросов' : value % 10 === 1 ? 'HTTP-запрос' : value % 10 >= 2 && value % 10 <= 4 ? 'HTTP-запроса' : 'HTTP-запросов';
+    const svg = name => `<svg aria-hidden="true"><use href="#${name}"/></svg>`;
+    const appById = id => apps.find(app => app.id === id);
+    const requests = raw.map((r, id) => {
+      const [offset, duration, method, version, url, status, type, size, appId, messages] = r;
+      return { id, offset, duration, method, version, url, status, type, size, appId, messages, domain: new URL(url).hostname, speed: size / duration };
+    });
+    const connections = [];
+    const grouped = new Map();
+    requests.forEach(request => {
+      const key = `${request.appId}|${request.domain}|${request.version}|${request.status === 101 ? request.id : ''}`;
+      let connection = grouped.get(key);
+      if (!connection) {
+        const id = `c${connections.length + 1}`;
+        const url = new URL(request.url);
+        connection = {
+          id, appId: request.appId, app: appById(request.appId).name, domain: request.domain,
+          remote: `${/^\d+\./.test(request.domain) ? request.domain : `203.0.113.${20 + connections.length}`}:${url.port || (url.protocol === 'https:' ? '443' : '80')}`,
+          local: `192.168.1.12:${51000 + connections.length * 13}`, transport: 'TCP',
+          protocol: request.status === 101 ? 'WSS' : request.version === 'HTTP/2' ? 'H2 / TLS' : url.protocol === 'https:' ? 'H1 / TLS' : 'HTTP/1.1',
+          state: request.status === 101 && request.messages === 2 ? 'Закрыто' : 'Установлено', route: request.appId === 'system' ? 'Напрямую' : 'VPN',
+          requests: [], noHttpReason: ''
+        };
+        grouped.set(key, connection); connections.push(connection);
+      }
+      request.connectionId = connection.id;
+      connection.requests.push(request);
+    });
+    connections.forEach((connection, index) => {
+      connection.count = connection.requests.length;
+      connection.down = connection.requests.reduce((total, request) => total + request.size, 0) + 1.8;
+      connection.up = connection.count * .63 + .9;
+      connection.speed = connection.state === 'Закрыто' ? 0 : connection.down / (3 + index % 5);
+      connection.duration = Math.max(...connection.requests.map(request => request.offset + request.duration)) - Math.min(...connection.requests.map(request => request.offset)) + .12;
+    });
+    [
+      { appId: 'ayu', domain: 'Telegram DC 2', remote: '198.51.100.91:443', transport: 'TCP', protocol: 'MTProto', state: 'Установлено', down: 426.4, up: 18.7, speed: 12.8, duration: 381.6, route: 'VPN', noHttpReason: 'Соединение использует MTProto. HTTP-запросов в нём нет.' },
+      { appId: 'steam', domain: 'Steam · игровой сервер', remote: '198.51.100.54:27032', transport: 'UDP', protocol: 'UDP', state: 'Активно', down: 861.2, up: 114.6, speed: 31.4, duration: 204.7, route: 'VPN', noHttpReason: 'Игровой UDP-трафик. HTTP-запросов в этом соединении нет.' },
+      { appId: 'system', domain: 'DNS · cloudflare-dns.com', remote: '192.0.2.53:53', transport: 'UDP', protocol: 'DNS', state: 'Активно', down: 2.86, up: 1.24, speed: .4, duration: 16.4, route: 'Напрямую', noHttpReason: 'DNS-запросы по UDP. HTTP-запросов в этом соединении нет.' },
+      { appId: 'edge', domain: 'www.google.com', remote: '192.0.2.72:443', transport: 'UDP', protocol: 'QUIC', state: 'Активно', down: 68.7, up: 5.2, speed: 4.2, duration: 38.2, route: 'VPN', noHttpReason: 'QUIC-соединение видно, но расшифрованные HTTP/3-запросы в этом примере недоступны.' }
+    ].forEach(connection => connections.push({ ...connection, id: `c${connections.length + 1}`, app: appById(connection.appId).name, local: `192.168.1.12:${54000 + connections.length * 7}`, count: 0, requests: [] }));
+    const initialExpanded = connections.find(connection => connection.domain === 'www.youtube.com').id;
+    const expanded = new Set([initialExpanded]);
+    let selectedApp = 'all', scope = 'all', sortKey = 'count', sortDirection = -1, selected = null, paused = false;
+
+    function appIcon(app) {
+      return app.icon === 'all' ? svg('grid') : ({ edge: 'e', code: 'Z', ayu: 'A', steam: 'S', system: svg('grid'), sentor: svg('code') }[app.icon]);
+    }
+    function renderApps() {
+      const query = $('app-search').value.toLowerCase().trim();
+      $('app-list').innerHTML = apps.filter(app => `${app.name} ${app.subtitle}`.toLowerCase().includes(query)).map(app => {
+        const count = connections.filter(connection => app.id === 'all' || connection.appId === app.id).length;
+        return `<button class="app-row ${selectedApp === app.id ? 'active' : ''}" data-app="${app.id}" aria-pressed="${selectedApp === app.id}"><span class="app-icon icon-${app.icon}" aria-hidden="true">${appIcon(app)}</span><span class="app-copy"><span class="app-name">${escapeHtml(app.name)}</span><span class="app-meta">${escapeHtml(app.subtitle)}</span></span><span class="app-count" title="Соединений">${count}</span></button>`;
+      }).join('') || '<div class="empty">Приложение не найдено</div>';
+    }
+    function hasErrors(connection) { return connection.requests.some(request => request.status >= 400); }
+    function requestMatches(request, query) {
+      return ($('method-filter').value === 'all' || request.method === $('method-filter').value)
+        && ($('status-filter').value === 'all' || String(request.status).startsWith($('status-filter').value))
+        && (scope !== 'errors' || request.status >= 400)
+        && (!query || `${request.url} ${request.method} ${request.version} ${request.status} ${request.type}`.toLowerCase().includes(query));
+    }
+    function visibleConnections() {
+      const query = $('request-search').value.toLowerCase().trim();
+      const httpFilter = $('method-filter').value !== 'all' || $('status-filter').value !== 'all' || scope === 'errors';
+      return connections.filter(connection => selectedApp === 'all' || connection.appId === selectedApp).map(connection => {
+        const parentMatches = !query || `${connection.app} ${connection.domain} ${connection.remote} ${connection.local} ${connection.protocol} ${connection.transport} ${connection.state} ${connection.route}`.toLowerCase().includes(query);
+        const matchingRequests = connection.requests.filter(request => requestMatches(request, parentMatches ? '' : query));
+        return { connection, matchingRequests, autoExpand: httpFilter || Boolean(query && !parentMatches) };
+      }).filter(({ connection, matchingRequests }) => {
+        if (scope === 'http' && !connection.count) return false;
+        if (scope === 'other' && connection.count) return false;
+        if (httpFilter && !matchingRequests.length) return false;
+        if (query && !`${connection.app} ${connection.domain} ${connection.remote} ${connection.local} ${connection.protocol} ${connection.transport} ${connection.state} ${connection.route}`.toLowerCase().includes(query) && !matchingRequests.length) return false;
+        return true;
+      }).sort((a, b) => {
+        const av = a.connection[sortKey], bv = b.connection[sortKey];
+        return (typeof av === 'number' ? av - bv : av.localeCompare(bv, 'ru')) * sortDirection || a.connection.id.localeCompare(b.connection.id, 'en', { numeric: true });
+      });
+    }
+    function statusClass(status) { return status >= 400 ? 'error' : status >= 300 ? 'redirect' : status < 200 ? 'informational' : ''; }
+    function isExpanded(item) { return item.autoExpand ? !expanded.has(`closed:${item.connection.id}`) : expanded.has(item.connection.id); }
+    function renderRequest(request) {
+      const split = request.url.indexOf('://') + 3;
+      return `<tr class="request-row ${selected?.kind === 'request' && selected.id === request.id ? 'selected' : ''}" data-request="${request.id}" tabindex="0" aria-selected="${selected?.kind === 'request' && selected.id === request.id}" title="Подробности HTTP-запроса">
+        <td class="number muted">${number(request.offset, 3)}</td><td class="number muted">${number(request.duration, 3)}</td>
+        <td class="method-cell ${request.method.toLowerCase()}">${request.method}</td><td class="version-cell">${request.version}</td>
+        <td class="url-cell" title="${escapeHtml(request.url)}"><span class="url-inner"><span class="url-text"><span class="scheme">${escapeHtml(request.url.slice(0, split))}</span>${escapeHtml(request.url.slice(split))}</span>${request.messages ? `<span class="ws-badge">${request.messages} msg ↕</span>` : ''}</span></td>
+        <td class="status-cell ${statusClass(request.status)}">${request.status}</td><td class="type-cell" title="${escapeHtml(request.type)}">${escapeHtml(request.type)}</td>
+        <td class="number">${number(request.size, 3)}</td><td class="number green">${number(request.speed, 2)}</td>
+      </tr>`;
+    }
+    function renderConnection(item) {
+      const { connection: c, matchingRequests } = item;
+      const open = c.count && isExpanded(item);
+      const active = selected?.kind === 'connection' && selected.id === c.id;
+      const countLabel = matchingRequests.length === c.count ? c.count : `${matchingRequests.length}/${c.count}`;
+      return `<tr class="connection-row ${open ? 'expanded' : ''} ${active ? 'selected' : ''}" data-connection="${c.id}" tabindex="0" aria-selected="${active}" title="${c.count ? 'Двойной клик — раскрыть / свернуть запросы · ' : ''}Подробности соединения · ${escapeHtml(c.transport)} · ${escapeHtml(c.remote)}">
+        <td>${c.count ? `<button class="expand-button" data-expand="${c.id}" aria-expanded="${Boolean(open)}" aria-controls="requests-${c.id}" aria-label="${open ? 'Свернуть' : 'Раскрыть'} HTTP-запросы ${escapeHtml(c.domain)}">${svg('chevron')}</button>` : '<span class="leaf" aria-hidden="true"></span>'}</td>
+        <td class="app-cell" title="${escapeHtml(c.app)}"><i class="app-dot ${c.appId}"></i>${escapeHtml(c.app)}</td>
+        <td class="host-cell" title="${escapeHtml(c.domain)}"><span class="host-name">${escapeHtml(c.domain)}</span><span class="host-remote">${escapeHtml(c.remote)}</span></td><td class="remote-cell">${escapeHtml(c.remote)}</td>
+        <td title="${escapeHtml(c.transport)} · ${escapeHtml(c.protocol)}"><span class="protocol-badge ${/TLS|WSS/.test(c.protocol) ? 'secure' : ''}">${escapeHtml(c.protocol)}</span></td>
+        <td class="state-cell ${c.state === 'Закрыто' ? 'closed' : ''}"><i class="dot"></i>${c.state}</td>
+        <td>${c.count ? `<button class="count-button" data-expand="${c.id}" aria-label="${open ? 'Свернуть' : 'Показать'} ${c.count} ${requestNoun(c.count)} ${escapeHtml(c.domain)}">${countLabel}${hasErrors(c) ? '<i class="error-dot" title="Есть HTTP-ошибки"></i>' : ''}</button>` : `<span class="subtle" title="${escapeHtml(c.noHttpReason)}">—</span>`}</td>
+        <td class="number"><span class="traffic-cell"><span class="down">${number(c.down, 1)}</span><span class="subtle">/</span><span class="up">${number(c.up, 1)}</span></span></td>
+        <td class="number ${c.speed ? 'green' : 'subtle'}">${c.speed ? number(c.speed, 1) : '—'}</td><td class="number muted">${number(c.duration, 1)}</td>
+        <td><span class="route-badge ${c.route === 'Напрямую' ? 'direct' : ''}">${c.route}</span></td>
+      </tr>${c.count ? `<tr class="nested-row" id="requests-${c.id}" ${open ? '' : 'hidden'}><td colspan="${matchMedia('(max-width: 1400px)').matches ? 8 : 11}"><div class="request-group">
+        <div class="group-heading">${svg('link')}<b>HTTP-запросы</b><span>· ${matchingRequests.length === c.count ? c.count : `${matchingRequests.length} из ${c.count}`} в этом соединении</span><span class="group-end">${escapeHtml(c.transport)} · ${escapeHtml(c.remote)}</span></div>
+        <table class="request-table" aria-label="HTTP-запросы ${escapeHtml(c.domain)}"><colgroup><col class="offset"><col class="request-duration"><col class="method"><col class="version"><col class="url"><col class="status"><col class="type"><col class="size"><col class="request-speed"></colgroup>
+          <thead><tr><th scope="col">Время, с</th><th scope="col">Длит., с</th><th scope="col">Метод</th><th scope="col">Версия</th><th scope="col">Полный URL</th><th scope="col">Статус</th><th scope="col">Тип содержимого</th><th scope="col">КБ ↓</th><th scope="col">КБ/с</th></tr></thead>
+          <tbody>${matchingRequests.map(renderRequest).join('')}</tbody></table>
+        <div class="group-foot">Трафик соединения включает служебные данные · КБ запроса — объём HTTP-ответа</div>
+      </div></td></tr>` : ''}`;
+    }
+    function render() {
+      const visible = visibleConnections();
+      if (selected && !visible.some(item => selected.kind === 'connection' ? item.connection.id === selected.id : item.matchingRequests.some(request => request.id === selected.id))) closeDetail();
+      $('connections').innerHTML = visible.map(renderConnection).join('');
+      $('empty').hidden = visible.length !== 0;
+      $('table-hint').hidden = visible.length === 0 || selected !== null;
+      $('view-app').textContent = appById(selectedApp).name;
+      const appConnections = connections.filter(c => selectedApp === 'all' || c.appId === selectedApp);
+      $('count-all').textContent = appConnections.length;
+      $('count-http').textContent = appConnections.filter(c => c.count).length;
+      $('count-other').textContent = appConnections.filter(c => !c.count).length;
+      $('count-errors').textContent = appConnections.filter(hasErrors).length;
+      document.querySelectorAll('[data-scope]').forEach(button => button.setAttribute('aria-pressed', button.dataset.scope === scope));
+      $('row-count').innerHTML = `<b>${visible.length}</b> из ${connections.length} соединений`;
+      const requestCount = visible.reduce((sum, item) => sum + item.matchingRequests.length, 0);
+      $('request-count').innerHTML = `<b>${requestCount}</b> ${requestNoun(requestCount)}`;
+      $('totals').innerHTML = `↓ <b>${number(visible.reduce((sum, item) => sum + item.connection.down, 0), 1)} КБ</b>`;
+      $('clear-filters').hidden = selectedApp === 'all' && scope === 'all' && !$('request-search').value && $('method-filter').value === 'all' && $('status-filter').value === 'all';
+      const expandable = visible.filter(item => item.connection.count);
+      const allExpanded = expandable.length > 0 && expandable.every(isExpanded);
+      $('expand-all').disabled = expandable.length === 0;
+      $('expand-all').setAttribute('aria-pressed', allExpanded);
+      $('expand-all').querySelector('span').textContent = allExpanded ? 'Свернуть' : 'Развернуть';
+      $('expand-all').title = `${allExpanded ? 'Свернуть' : 'Развернуть'} HTTP-запросы всех видимых соединений`;
+      document.querySelectorAll('th[data-key]').forEach(th => {
+        const active = th.dataset.key === sortKey;
+        if (active) th.setAttribute('aria-sort', sortDirection === 1 ? 'ascending' : 'descending');
+        else th.removeAttribute('aria-sort');
+        th.querySelector('.sort-arrow').textContent = active ? (sortDirection === 1 ? '↑' : '↓') : '';
+      });
+    }
+    function facts(items) { return `<dl class="detail-facts">${items.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl>`; }
+    function openConnection(id) {
+      const c = connections.find(connection => connection.id === id);
+      if (!c) return;
+      selected = { kind: 'connection', id };
+      $('detail-kind').textContent = 'СОЕДИНЕНИЕ';
+      $('detail-url').textContent = `${c.domain} · ${c.remote}`;
+      $('detail-url').title = `${c.local} → ${c.remote}`;
+      $('detail-body').innerHTML = `<div><div class="detail-label">Сеть и процесс</div>${facts([['Приложение / PID', `${c.app} · ${appById(c.appId).pid}`], ['Локальный адрес', c.local], ['Удалённый адрес', c.remote], ['Транспорт / протокол', `${c.transport} · ${c.protocol}`], ['Состояние / маршрут', `${c.state} · ${c.route}`]])}</div>
+        <div><div class="detail-label">HTTP внутри соединения</div>${c.count ? `<p class="detail-copy"><b>${c.count} ${requestNoun(c.count)}</b> · ${c.requests.filter(request => request.status >= 400).length} с ошибкой.<br>Метод, полный URL, статус и заголовки доступны у каждого запроса.</p><button class="button" data-reveal="${c.id}">${svg('chevron')}Показать запросы</button>` : `<p class="detail-copy">${escapeHtml(c.noHttpReason)}</p><p class="detail-copy">Адрес, состояние и объём трафика доступны в общей строке.</p>`}</div>
+        <div class="timing-section"><div class="detail-label">Трафик соединения</div>${facts([['Получено', `${number(c.down)} КБ`], ['Отправлено', `${number(c.up)} КБ`], ['Текущая скорость', `${number(c.speed)} КБ/с`], ['Время жизни', `${number(c.duration)} с`]])}</div>`;
+      $('detail').hidden = false;
+      $('table-hint').hidden = true;
+      // Сохраняем DOM-строки между кликами, чтобы браузер распознал dblclick.
+      $('connections').querySelectorAll('[data-connection], [data-request]').forEach(row => {
+        const active = row.dataset.connection === id;
+        row.classList.toggle('selected', active);
+        row.setAttribute('aria-selected', active);
+      });
+    }
+    function openRequest(id) {
+      const request = requests.find(item => item.id === id);
+      if (!request) return;
+      const c = connections.find(connection => connection.id === request.connectionId);
+      selected = { kind: 'request', id };
+      $('detail-kind').textContent = 'HTTP-ЗАПРОС';
+      $('detail-url').textContent = request.url; $('detail-url').title = request.url;
+      const statusText = { 101: 'Switching Protocols', 200: 'OK', 204: 'No Content', 301: 'Moved Permanently', 404: 'Not Found', 503: 'Service Unavailable' }[request.status] || '';
+      const headers = request.status === 101 ? 'upgrade: websocket\nconnection: Upgrade\nsec-websocket-accept: [пример]' : `content-type: ${request.type}\n${request.status === 204 ? '' : `content-length: ${Math.round(request.size * 1024)}\n`}cache-control: no-cache`;
+      $('detail-body').innerHTML = `<div><div class="detail-label">Запрос и его соединение</div>${facts([['Метод / версия', `${request.method} · ${request.version}`], ['Статус', `${request.status} ${statusText}`], ['Приложение', c.app], ['Соединение', `${c.transport} · ${c.remote}`], ['Маршрут', c.route]])}</div>
+        <div class="headers-section"><div class="detail-label">Пример заголовков ответа</div><pre class="headers">${escapeHtml(headers)}</pre></div>
+        <div class="timing-section"><div class="detail-label">Пример этапов запроса</div><div class="heading-sub">${number(request.duration, 3)} с · ${number(request.size, 3)} КБ ↓</div><div class="timing"><span></span><span></span><span></span><span></span></div><div class="timing-legend"><span>DNS</span><span>Соединение</span><span>Ожидание</span><span>Загрузка</span></div><p class="detail-copy" style="margin-top:12px">Полный URL — в строке выше.<br>${request.messages ? `${request.messages} сообщений WebSocket · ` : ''}Скорость ответа ${number(request.speed)} КБ/с.</p></div>`;
+      $('detail').hidden = false; render();
+    }
+    function closeDetail() { selected = null; $('detail').hidden = true; }
+    function toggleExpanded(id) {
+      const item = visibleConnections().find(entry => entry.connection.id === id);
+      if (!item) return;
+      if (item.autoExpand) {
+        if (isExpanded(item)) expanded.add(`closed:${id}`); else expanded.delete(`closed:${id}`);
+      } else {
+        if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+      }
+      if (selected?.kind === 'request' && item.connection.requests.some(request => request.id === selected.id)) closeDetail();
+      render();
+    }
+    function resetFilters() {
+      selectedApp = 'all'; scope = 'all';
+      $('request-search').value = ''; $('app-search').value = '';
+      $('method-filter').value = 'all'; $('status-filter').value = 'all';
+      expanded.clear(); expanded.add(initialExpanded);
+      closeDetail(); renderApps(); render();
+    }
+    function filtersChanged() {
+      for (const id of expanded) if (id.startsWith('closed:')) expanded.delete(id);
+      render();
+    }
+    $('app-search').addEventListener('input', renderApps);
+    $('app-list').addEventListener('click', event => {
+      const button = event.target.closest('[data-app]');
+      if (!button) return;
+      selectedApp = button.dataset.app; closeDetail(); renderApps(); filtersChanged();
+    });
+    document.querySelectorAll('[data-scope]').forEach(button => button.addEventListener('click', () => {
+      scope = button.dataset.scope;
+      // «Без HTTP» должно сразу показывать такие соединения, даже после HTTP-фильтра.
+      if (scope === 'other') { $('method-filter').value = 'all'; $('status-filter').value = 'all'; }
+      closeDetail(); filtersChanged();
+    }));
+    ['request-search', 'method-filter', 'status-filter'].forEach(id => $(id).addEventListener(id === 'request-search' ? 'input' : 'change', () => {
+      if (id !== 'request-search' && $(id).value !== 'all' && scope === 'other') scope = 'all';
+      filtersChanged();
+    }));
+    document.querySelectorAll('th[data-key] button').forEach(button => button.addEventListener('click', () => {
+      const key = button.closest('th').dataset.key;
+      sortDirection = sortKey === key ? -sortDirection : 1; sortKey = key; render();
+    }));
+    $('connections').addEventListener('click', event => {
+      const expandButton = event.target.closest('[data-expand]');
+      if (expandButton) { toggleExpanded(expandButton.dataset.expand); return; }
+      const requestRow = event.target.closest('[data-request]');
+      if (requestRow) { openRequest(Number(requestRow.dataset.request)); return; }
+      const connectionRow = event.target.closest('[data-connection]');
+      if (connectionRow && event.detail < 2) openConnection(connectionRow.dataset.connection);
+    });
+    $('connections').addEventListener('dblclick', event => {
+      if (event.target.closest('[data-expand], [data-request]')) return;
+      const connectionRow = event.target.closest('[data-connection]');
+      if (!connectionRow?.querySelector('[data-expand]')) return;
+      const id = connectionRow.dataset.connection;
+      closeDetail(); toggleExpanded(id);
+      $('connections').querySelector(`[data-connection="${id}"]`)?.focus({ preventScroll: true });
+    });
+    $('connections').addEventListener('keydown', event => {
+      if (event.target.closest('button')) return;
+      const row = event.target.closest('[data-request], [data-connection]');
+      if (!row) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        if (row.dataset.request !== undefined) openRequest(Number(row.dataset.request)); else openConnection(row.dataset.connection);
+      }
+      if ((event.key === 'ArrowRight' || event.key === 'ArrowLeft') && row.dataset.connection) {
+        const item = visibleConnections().find(entry => entry.connection.id === row.dataset.connection);
+        if (item?.connection.count && isExpanded(item) !== (event.key === 'ArrowRight')) { event.preventDefault(); toggleExpanded(row.dataset.connection); }
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        const visibleRows = [...$('connections').querySelectorAll('[data-request], [data-connection]')].filter(element => element.getClientRects().length);
+        visibleRows[visibleRows.indexOf(row) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus();
+      }
+      // Перерисовка сохраняет клавиатурный фокус на выбранной строке.
+      const selector = row.dataset.request !== undefined ? `[data-request="${row.dataset.request}"]` : `[data-connection="${row.dataset.connection}"]`;
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') $('connections').querySelector(selector)?.focus({ preventScroll: true });
+    });
+    $('detail-body').addEventListener('click', event => {
+      const button = event.target.closest('[data-reveal]');
+      if (!button) return;
+      const id = button.dataset.reveal;
+      expanded.add(id); expanded.delete(`closed:${id}`); closeDetail(); render();
+      document.querySelector(`[data-connection="${id}"]`)?.scrollIntoView({ block: 'nearest' });
+    });
+    $('expand-all').addEventListener('click', () => {
+      const items = visibleConnections().filter(item => item.connection.count);
+      const collapse = items.every(isExpanded);
+      items.forEach(item => {
+        const id = item.connection.id;
+        if (collapse) { expanded.delete(id); if (item.autoExpand) expanded.add(`closed:${id}`); }
+        else { expanded.add(id); expanded.delete(`closed:${id}`); }
+      });
+      if (collapse && selected?.kind === 'request') closeDetail();
+      render();
+    });
+    $('close-detail').addEventListener('click', () => { closeDetail(); render(); });
+    document.querySelectorAll('.density-control button').forEach(button => button.addEventListener('click', () => {
+      document.documentElement.dataset.density = button.dataset.density;
+      document.querySelectorAll('.density-control button').forEach(item => item.setAttribute('aria-pressed', item === button));
+    }));
+    $('theme-toggle').addEventListener('click', () => {
+      const light = document.documentElement.dataset.theme !== 'light';
+      document.documentElement.dataset.theme = light ? 'light' : 'dark';
+      $('theme-toggle').querySelector('span').textContent = light ? 'Тёмная' : 'Светлая';
+    });
+    $('pause-toggle').addEventListener('click', () => {
+      paused = !paused;
+      $('pause-toggle').setAttribute('aria-pressed', paused);
+      $('pause-toggle').setAttribute('aria-label', paused ? 'Продолжить просмотр демоданных' : 'Приостановить просмотр демоданных');
+      $('pause-toggle').title = paused ? 'Продолжить просмотр демоданных' : 'Пауза — пример состояния';
+      $('pause-toggle').querySelector('use').setAttribute('href', paused ? '#play' : '#pause');
+      $('capture-state').classList.toggle('paused', paused);
+      $('capture-state').querySelector('span').textContent = paused ? 'Пауза · демоданные' : 'Демоданные';
+    });
+    ['clear-filters', 'empty-reset', 'connections-nav'].forEach(id => $(id).addEventListener('click', resetFilters));
+    $('reset').addEventListener('click', () => { sortKey = 'count'; sortDirection = -1; resetFilters(); $('table-scroll').scrollTo(0, 0); });
+    matchMedia('(max-width: 1400px)').addEventListener('change', event => {
+      document.querySelectorAll('.nested-row > td').forEach(cell => { cell.colSpan = event.matches ? 8 : 11; });
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        const focusTarget = selected;
+        closeDetail(); render();
+        if (focusTarget) $('connections').querySelector(focusTarget.kind === 'request' ? `[data-request="${focusTarget.id}"]` : `[data-connection="${focusTarget.id}"]`)?.focus({ preventScroll: true });
+      }
+      if (event.key === '/' && !['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName)) { event.preventDefault(); $('request-search').focus(); }
+    });
+    $('stat-connections').innerHTML = `${connections.length}<small>${connections.filter(c => c.state !== 'Закрыто').length} активных</small>`;
+    $('stat-requests').innerHTML = `${requests.length}<small>внутри соединений</small>`;
+    renderApps(); render();
+  </script>
+</body>
+</html>

@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_TOOLS_DIR: &str = "D:\\NetTools";
 pub const WINWS_NAME: &str = "winws.exe";
+// zapret2 (Flowseal 2.0.0+) называет бинарник иначе
+pub const WINWS2_NAME: &str = "winws2.exe";
 pub const TG_EXE_NAME: &str = "TgWsProxy_windows.exe";
 // WARP-ядро (amneziawg-go, вынесенный в процесс): живёт в
 // tools\vpn\core рядом с wintun.dll
@@ -105,6 +107,23 @@ pub fn adsdns_state_file(tools: &Path) -> PathBuf {
 // бэкап DNS адаптеров до переключения на 127.0.0.1
 pub fn adsdns_backup_file(tools: &Path) -> PathBuf {
     tools.join("ads_dns_backup.json")
+}
+
+// причина последнего неудачного старта резолвера (стирается при успешном)
+pub fn adsdns_last_error_file(tools: &Path) -> PathBuf {
+    tools.join("adsdns_last_error.txt")
+}
+
+// ---------- Sentor DNS ----------
+
+// профили DNS-защиты: сервер, протокол, фильтры и свои правила
+pub fn dns_config_path(tools: &Path) -> PathBuf {
+    tools.join("dns.json")
+}
+
+// счётчики запросов для графика (только числа, без доменов)
+pub fn dns_stats_path(tools: &Path) -> PathBuf {
+    tools.join("dns_stats.json")
 }
 
 // ---------- CSQTT (туннель через TURN/RTP) ----------
@@ -235,7 +254,11 @@ pub fn zapret_dir(tools: &Path) -> (PathBuf, bool) {
 
 fn zapret_dir_uncached(tools: &Path) -> (PathBuf, bool) {
     let root = tools.join("zapret");
-    let winws = find_file(&root, WINWS_NAME, 4);
+    // валидно любое ядро: winws.exe (≤1.10.x) или winws2.exe (zapret2 в 2.0.0+)
+    let mut winws = find_file(&root, WINWS_NAME, 4);
+    if winws.as_os_str().is_empty() {
+        winws = find_file(&root, WINWS2_NAME, 4);
+    }
     if winws.as_os_str().is_empty() {
         return (root, false);
     }

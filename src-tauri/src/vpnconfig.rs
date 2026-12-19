@@ -275,6 +275,9 @@ pub fn write_vpn_config(
     let mut route = Map::new();
     route.insert("final".into(), json!("proxy"));
     route.insert("auto_detect_interface".into(), json!(true));
+    // без find_process ядро не определяет процесс соединения — вкладка «Трафик»
+    // показывает сплошное «Прочее» (процесс ищется по системной таблице соединений)
+    route.insert("find_process".into(), json!(true));
     let mut cfg = Map::new();
     cfg.insert("log".into(), json!({"level": "info"}));
     cfg.insert("outbounds".into(), json!([out, {"type": "direct", "tag": "direct"}]));
@@ -681,6 +684,9 @@ pub fn write_chain_tun_config(
     let mut route = Map::new();
     route.insert("final".into(), json!("proxy"));
     route.insert("auto_detect_interface".into(), json!(true));
+    // без find_process ядро не определяет процесс соединения — вкладка «Трафик»
+    // показывает сплошное «Прочее» (процесс ищется по системной таблице соединений)
+    route.insert("find_process".into(), json!(true));
     route.insert(
         "rules".into(),
         json!([

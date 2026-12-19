@@ -28,6 +28,14 @@ pub fn vpn_disconnect_cmd(app: &tauri::AppHandle) -> String {
     "ok".to_string()
 }
 
+#[tauri::command]
+pub fn vpn_check_skip() -> String {
+    // «Остановить проверку и подключиться»: проба при следующей проверке
+    // пунктов вернёт успех сразу (флаг сбрасывается в начале проверки)
+    crate::conn::VPN_CHECK_SKIP.store(true, std::sync::atomic::Ordering::Relaxed);
+    "ok".to_string()
+}
+
 // Диагностика WebView: фронтенд-зонд пишет сюда состояние шима/IPC.
 // Пишем в каталог tools (а не в захардкоженный dev-путь исходников).
 #[tauri::command]
@@ -104,7 +112,7 @@ pub fn get_status(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Status {
         zapret_installed: installed,
         zapret_dir: zdir.display().to_string(),
         strategies,
-        zapret_running: crate::sysinfo::process_running_cached(paths::WINWS_NAME),
+        zapret_running: crate::sysinfo::winws_any_running_cached(),
         tg_installed: tools.join("tgproxy").join(paths::TG_EXE_NAME).exists(),
         tg_running: crate::sysinfo::process_running_cached(paths::TG_EXE_NAME),
         selected: paths::selected_strategy(&tools),
@@ -131,7 +139,7 @@ pub fn get_traffic(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Traffic
         telegram_bytes: *st.totals.get("telegram").unwrap_or(&0),
         telegram_rate: 0,
         telegram_running: crate::sysinfo::process_running_cached(paths::TG_EXE_NAME),
-        discord_running: crate::sysinfo::process_running_cached(paths::WINWS_NAME),
+        discord_running: crate::sysinfo::winws_any_running_cached(),
     };
     let Some(last) = st.last_sample else {
         st.last_sample = Some(now);
@@ -217,11 +225,21 @@ fn verify_install_impl(state: &AppState, which: &str) -> VerifyResult {
             if !installed {
                 return VerifyResult {
                     ok: false,
-                    report: format!("❌ Zapret не установлен (в {} нет winws.exe). Нажми «Установить».", root.display()),
+                    report: format!("❌ Zapret не установлен (в {} нет winws.exe/winws2.exe). Нажми «Установить».", root.display()),
                 };
             }
-            let (size, pe) = is_pe(&paths::find_file(&root, paths::WINWS_NAME, 4));
-            line(pe && size > 0, &format!("winws.exe ({} КБ)", size / 1024));
+            // ядро: winws.exe (≤1.10.x) или winws2.exe (zapret2 в 2.0.0+)
+            let core = {
+                let f = paths::find_file(&root, paths::WINWS_NAME, 4);
+                if f.as_os_str().is_empty() {
+                    paths::find_file(&root, paths::WINWS2_NAME, 4)
+                } else {
+                    f
+                }
+            };
+            let (size, pe) = is_pe(&core);
+            let core_label = core.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "winws".into());
+            line(pe && size > 0, &format!("{} ({} КБ)", core_label, size / 1024));
             line(
                 !paths::find_file(&root, "WinDivert64.sys", 4).as_os_str().is_empty(),
                 "WinDivert64.sys (драйвер)",
@@ -236,7 +254,7 @@ fn verify_install_impl(state: &AppState, which: &str) -> VerifyResult {
             if !v.is_empty() {
                 b.push_str(&format!("ℹ️ версия: {}\n", v));
             }
-            if crate::sysinfo::process_running(paths::WINWS_NAME) {
+            if crate::sysinfo::winws_any_running() {
                 b.push_str("✅ winws сейчас запущен — Zapret работает\n");
             } else {
                 b.push_str("ℹ️ winws сейчас не запущен — включи кнопку Discord, чтобы проверить в деле\n");
@@ -425,8 +443,8 @@ pub async fn check_updates(state: tauri::State<'_, std::sync::Arc<AppState>>) ->
 // ---------- checker ----------
 
 #[tauri::command]
-pub fn checker_start(state: tauri::State<'_, std::sync::Arc<AppState>>, auto_select: bool) -> String {
-    crate::checker::checker_start(&state.tools(), auto_select)
+pub fn checker_start(state: tauri::State<'_, std::sync::Arc<AppState>>, auto_select: bool, only_failed: bool) -> String {
+    crate::checker::checker_start(&state.tools(), auto_select, only_failed)
 }
 
 #[tauri::command]
@@ -475,7 +493,11 @@ pub async fn open_checker(app: tauri::AppHandle) -> String {
     // этот поток ждёт результата через мьютекс, не блокируя ни event loop,
     // ни runtime.
     let app2 = app.clone();
-    let created = std::sync::Arc::new(std::sync::Mutex::new(Err("не выполнено".to_string())));
+    // Some(Ok/Err) = замыкание реально выполнено главным потоком; None = ещё нет
+    let created = std::sync::Arc::new((
+        std::sync::Mutex::new(None::<Result<(), String>>),
+        std::sync::Condvar::new(),
+    ));
     let created2 = created.clone();
     let _ = app.run_on_main_thread(move || {
         let res = tauri::WebviewWindowBuilder::new(
@@ -487,9 +509,28 @@ pub async fn open_checker(app: tauri::AppHandle) -> String {
         .inner_size(1150.0, 740.0)
         .center()
         .build();
-        *created2.lock().unwrap_or_else(|e| e.into_inner()) = res.map(|_| ()).map_err(|e| e.to_string());
+        let (mx, cv) = &*created2;
+        let mut g = mx.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(res.map(|_| ()).map_err(|e| e.to_string()));
+        cv.notify_all();
     });
-    let res = created.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // постинг замыкания асинхронный: мгновенное чтение мьютекса ловило гонку —
+    // event loop ещё не успел выполнить build(), и окно «не открывалось»
+    // с дефолтным «не выполнено», хотя окно открывалось нормально.
+    // Ждём фактического выполнения до 3 секунд.
+    let (mx, cv) = &*created;
+    let mut g = mx.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while g.is_none() && std::time::Instant::now() < deadline {
+        let (g2, _) = cv
+            .wait_timeout(g, std::time::Duration::from_millis(100))
+            .unwrap_or_else(|e| e.into_inner());
+        g = g2;
+    }
+    let res = match &*g {
+        Some(r) => r.clone(),
+        None => Err("главный поток не ответил за 3 с".to_string()),
+    };
     match res {
         Ok(_) => "🪟 Окно проверки открыто".to_string(),
         Err(e) => format!("❌ Окно проверки не открылось: {}", e),
@@ -622,6 +663,29 @@ pub fn pwdtt_status() -> PwdttStatusInfo {
 #[tauri::command]
 pub fn pwdtt_log() -> String {
     crate::wdtt_session::log_text()
+}
+
+#[tauri::command]
+pub fn pwdtt_vk_account_status(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+) -> crate::vk_account::AccountStatus {
+    crate::vk_account::status(&state.tools())
+}
+
+#[tauri::command]
+pub async fn pwdtt_vk_account_login(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+) -> Result<String, String> {
+    crate::vk_account::start_login(app, state.tools())
+}
+
+#[tauri::command]
+pub fn pwdtt_vk_account_logout(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+) -> Result<String, String> {
+    crate::vk_account::logout(&app, &state.tools())
 }
 
 // ---------- cqstt (CSQTT — туннель через TURN/RTP) ----------
@@ -1957,4 +2021,220 @@ mod tests {
         let s3 = csqtt_parse_v2("v=2&peer=9.9.9.9:47000&password=x").unwrap();
         assert_eq!(s3.peer, "9.9.9.9:47000");
     }
+}
+
+// ---------- Трафик: вкладка «Трафик» (живые соединения clash-API sing-box) ----------
+
+#[tauri::command]
+pub fn traffic_state() -> crate::traffic::TrafficStateInfo {
+    crate::traffic::state_info()
+}
+
+#[tauri::command]
+pub async fn traffic_chart(range: String) -> Result<Vec<crate::traffic::TrafficPoint>, String> {
+    Ok(tauri::async_runtime::spawn_blocking(move || crate::traffic::chart(&range))
+        .await
+        .map_err(|e| format!("❌ traffic_chart: {}", e))?)
+}
+
+#[tauri::command]
+pub fn traffic_usage() -> crate::traffic::TrafficUsageInfo {
+    crate::traffic::usage_info()
+}
+
+#[tauri::command]
+pub async fn traffic_icons(paths: Vec<String>) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    Ok(tauri::async_runtime::spawn_blocking(move || crate::traffic::icons_for(paths))
+        .await
+        .map_err(|e| format!("❌ traffic_icons: {}", e))?)
+}
+
+// ---------- Трафик всей системы (trafsys.rs): ETW + DNS + TCP-таблицы ----------
+
+#[tauri::command]
+pub fn traffic_sys_state() -> crate::trafsys::SysStateInfo {
+    crate::trafsys::sys_info()
+}
+
+#[tauri::command]
+pub async fn traffic_sys_chart(range: String) -> Result<Vec<crate::trafsys::SysPoint>, String> {
+    Ok(tauri::async_runtime::spawn_blocking(move || crate::trafsys::chart(&range))
+        .await
+        .map_err(|e| format!("❌ traffic_sys_chart: {}", e))?)
+}
+
+#[tauri::command]
+pub fn traffic_sys_usage() -> crate::trafsys::SysUsageInfo {
+    crate::trafsys::usage_info()
+}
+
+#[tauri::command]
+pub fn traffic_report(days: u32) -> crate::traffic_monitor::Report {
+    crate::traffic_monitor::report(days)
+}
+
+#[tauri::command]
+pub fn traffic_monitor_chart(range: String, source: String) -> Vec<crate::traffic_monitor::ChartPoint> {
+    crate::traffic_monitor::chart(&range, &source)
+}
+
+#[tauri::command]
+pub fn traffic_alerts() -> crate::traffic_monitor::Alerts { crate::traffic_monitor::alerts() }
+
+#[tauri::command]
+pub async fn traffic_save_rule(rule: crate::traffic_monitor::Rule) -> Result<crate::traffic_monitor::Alerts, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::traffic_monitor::save_rule(rule)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn traffic_alert_action(action: String, ids: Vec<String>, value: bool) -> Result<crate::traffic_monitor::Alerts, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::traffic_monitor::alert_action(&action, &ids, value)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn traffic_check_rule(id: String) -> Result<String, String> { crate::traffic_monitor::check_rule(&id) }
+
+// ---------- Пассивный системный HTTP/1.x, включён при запуске Sentor ----------
+
+#[tauri::command]
+pub fn http_debug_state() -> crate::httpdebug::FullState {
+    crate::httpdebug::full_state()
+}
+
+#[tauri::command]
+pub fn http_debug_start() -> Result<crate::httpdebug::FullState, String> {
+    crate::httpdebug::passive::start()?;
+    Ok(crate::httpdebug::full_state())
+}
+
+#[tauri::command]
+pub fn http_debug_stop() -> crate::httpdebug::FullState {
+    crate::httpdebug::passive::stop();
+    crate::httpdebug::full_state()
+}
+
+#[tauri::command]
+pub fn http_debug_clear() -> crate::httpdebug::FullState {
+    crate::httpdebug::passive::clear();
+    crate::httpdebug::full_state()
+}
+
+#[tauri::command]
+pub fn http_debug_detail(id: u64) -> Result<crate::httpdebug::RequestDetail, String> {
+    crate::httpdebug::passive::detail(id)
+}
+
+#[tauri::command]
+pub async fn http_debug_firewall(allow: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::httpdebug::firewall::configure(allow))
+        .await
+        .map_err(|e| format!("Не удалось завершить настройку брандмауэра: {e}"))?
+}
+
+#[tauri::command]
+pub async fn http_debug_https(window: tauri::WebviewWindow, action: String) -> Result<crate::httpdebug::FullState, String> {
+    let parent = window.hwnd().map_err(|e| format!("Не удалось открыть окно настройки HTTPS: {e}"))?.0 as usize;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::httphttps::configure(&action, parent)?;
+        Ok(crate::httpdebug::full_state())
+    }).await.map_err(|e| format!("Не удалось настроить HTTPS: {e}"))?
+}
+
+// ---------- Sentor DNS (логика — dns.rs; сам резолвер — отдельный процесс) ----------
+// async): правки ждут подтверждения резолвера, а замер провайдеров идёт по сети
+
+#[tauri::command(async)]
+pub fn dns_state(state: tauri::State<'_, std::sync::Arc<AppState>>) -> serde_json::Value {
+    crate::dns::state_of(&state)
+}
+
+// pid — процесс, чей журнал показывал интерфейс: после перезапуска резолвера
+// нумерация строк начинается заново, и он получает всё с reset = true
+#[tauri::command(async)]
+pub fn dns_journal(state: tauri::State<'_, std::sync::Arc<AppState>>, since: u64, pid: u64) -> serde_json::Value {
+    crate::dns::journal(&state.tools(), since, pid)
+}
+
+#[tauri::command(async)]
+pub fn dns_chart(state: tauri::State<'_, std::sync::Arc<AppState>>, range: String) -> Result<serde_json::Value, String> {
+    crate::dns::chart(&state.tools(), &range)
+}
+
+#[tauri::command(async)]
+pub fn dns_clear_journal(state: tauri::State<'_, std::sync::Arc<AppState>>) -> serde_json::Value {
+    crate::dns::clear_journal(&state.tools())
+}
+
+#[tauri::command(async)]
+pub fn dns_select_profile(state: tauri::State<'_, std::sync::Arc<AppState>>, index: usize) -> Result<serde_json::Value, String> {
+    crate::dns::select_profile(&state, index)
+}
+
+#[tauri::command(async)]
+pub fn dns_create_profile(state: tauri::State<'_, std::sync::Arc<AppState>>, name: String) -> Result<serde_json::Value, String> {
+    crate::dns::create_profile(&state, name.trim())
+}
+
+#[tauri::command(async)]
+pub fn dns_set_server(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    server: u8,
+    protocol: String,
+    address: String,
+) -> Result<serde_json::Value, String> {
+    crate::dns::set_server(&state, server, &protocol, &address)
+}
+
+#[tauri::command(async)]
+pub fn dns_set_filter(state: tauri::State<'_, std::sync::Arc<AppState>>, index: usize, on: bool) -> Result<serde_json::Value, String> {
+    crate::dns::set_filter(&state, index, on)
+}
+
+#[tauri::command(async)]
+pub fn dns_set_rule(state: tauri::State<'_, std::sync::Arc<AppState>>, domain: String, mode: u8) -> Result<serde_json::Value, String> {
+    crate::dns::set_rule(&state, &domain, mode)
+}
+
+#[tauri::command(async)]
+pub fn dns_remove_rule(state: tauri::State<'_, std::sync::Arc<AppState>>, domain: String) -> Result<serde_json::Value, String> {
+    crate::dns::remove_rule(&state, &domain)
+}
+
+#[tauri::command(async)]
+pub fn dns_set_logging(state: tauri::State<'_, std::sync::Arc<AppState>>, on: bool) -> Result<serde_json::Value, String> {
+    crate::dns::set_logging(&state, on)
+}
+
+// К моменту, когда истекает «Разрешить на 10 минут», интерфейс просит убрать
+// истёкшее правило: в конфиге остаётся прежнее (обычно «Заблокировать всегда»)
+#[tauri::command(async)]
+pub fn dns_prune_rules(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Result<serde_json::Value, String> {
+    crate::dns::prune_rules(&state)
+}
+
+// Тумблер «Защита» — тот же adsBlock, что на странице VPN. Резолвер
+// поднимается в фоне (netsh занимает секунды), состояние возвращается сразу:
+// интерфейс показывает «запускается…», пока резолвер не оживёт, а если попытка
+// кончилась неудачей — причину (dns::state)
+#[tauri::command(async)]
+pub fn dns_set_power(state: tauri::State<'_, std::sync::Arc<AppState>>, on: bool) -> Result<serde_json::Value, String> {
+    if crate::dns::set_power(&state, on)? {
+        let tools = state.tools();
+        crate::dns::power_action_started();
+        std::thread::spawn(move || {
+            let msg = if on {
+                crate::adsdns::adsdns_start(&tools)
+            } else {
+                crate::adsdns::adsdns_stop(&tools)
+            };
+            crate::logging::log_add("adsdns", &msg);
+            crate::dns::power_action_finished();
+        });
+    }
+    Ok(crate::dns::state_of(&state))
+}
+
+#[tauri::command(async)]
+pub fn dns_compare() -> serde_json::Value {
+    crate::dns::compare()
 }
