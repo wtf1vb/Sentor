@@ -14,18 +14,69 @@ DESIGNS = dict(connections='sentor-connections-unified-concept.html',
                alerts='sentor-traffic-alerts-concept.html')
 
 
+def _block_end(script, start):
+    """Индекс сразу после парной '}' для '{' в позиции start.
+
+    Считаем глубину скобок, пропуская строки и комментарии. Простое «первая
+    строка с отступом 4 и }» могло обрезать функцию раньше, если внутри тела
+    встречался такой отступ.
+    """
+    depth = 0
+    i, n, quote = start, len(script), None
+    while i < n:
+        c = script[i]
+        if quote:
+            if c == '\\':
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        elif c in '\'"`':
+            quote = c
+        elif c == '/' and i + 1 < n and script[i + 1] == '/':
+            j = script.find('\n', i)
+            i = n if j < 0 else j
+            continue
+        elif c == '/' and i + 1 < n and script[i + 1] == '*':
+            j = script.find('*/', i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        elif c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return -1
+
+
 def function_replace(script, name, replacement):
     match = re.search(r'^    (?:async )?function ' + re.escape(name) + r'\b[^\n]*', script, re.M)
     if not match:
         raise ValueError('Missing design function: ' + name)
-    if match.group().rstrip().endswith('}'):
-        end = match.end()
-    else:
-        closing = re.search(r'^    }\s*$', script[match.end():], re.M)
-        if not closing:
-            raise ValueError('Missing function boundary: ' + name)
-        end = match.end() + closing.end()
+    brace = script.find('{', match.start(), match.end())
+    if brace < 0:
+        raise ValueError('Missing function body: ' + name)
+    end = _block_end(script, brace)
+    if end < 0:
+        raise ValueError('Missing function boundary: ' + name)
     return script[:match.start()] + replacement.rstrip() + script[end:]
+
+
+def replace_once(script, old, new, label=None):
+    """Замена, которая падает, если образец не найден (или найден дважды)."""
+    count = script.count(old)
+    if count != 1:
+        raise ValueError(f'Design text for {label or old[:60]!r} found {count} times')
+    return script.replace(old, new)
+
+
+def resub_once(script, pattern, repl, label, flags=re.M):
+    result, count = re.subn(pattern, repl, script, flags=flags)
+    if count != 1:
+        raise ValueError(f'Design pattern for {label} matched {count} times')
+    return result
 
 
 def handler_replace(script, element, replacement):
@@ -53,29 +104,30 @@ for view, filename in DESIGNS.items():
         script = script[:start] + helpers + data + script[end:]
         script = handler_replace(script, 'pause-toggle', "    $('pause-toggle').addEventListener('click', toggleViewing);")
         script = script[:script.index("    $('stat-connections').innerHTML")] + init
-        script = script.replace("$('connections').innerHTML = visible.map(renderConnection).join('');", "T.syncRows($('connections'), visible.map(renderConnection).join(''));")
+        script = replace_once(script, "$('connections').innerHTML = visible.map(renderConnection).join('');", "T.syncRows($('connections'), visible.map(renderConnection).join(''));", 'connections rows')
     elif view == 'graphs':
         start = script.index('    const apps = ['); end = script.index('    const speedUnit =')
         script = script[:start] + data + script[end:]
-        script = re.sub(r'^    buildSamples\(\); render\(\);$', lambda _: init, script, flags=re.M)
+        script = resub_once(script, r'^    buildSamples\(\); render\(\);$', lambda _: init, 'graphs init')
     elif view == 'usage':
         start = script.index('    const apps = ['); end = script.index('    function volumeParts')
         script = script[:start] + data + script[end:]
-        script = script.replace("dateRangeLabel(bounds.start, bounds.end) + ' 2026'", "dateRangeLabel(bounds.start, bounds.end)")
-        script = script.replace('Демонстрационный отчёт Sentor', 'Отчёт Sentor по системному трафику').replace('sentor-usage-demo', 'sentor-usage')
-        script = script.replace('destinationsFor(bucket.stats)', 'destinationsFor(bucket.stats, bucket.bounds)')
-        script = re.sub(r'^    render\(\);$', lambda _: init, script, flags=re.M)
+        script = replace_once(script, "dateRangeLabel(bounds.start, bounds.end) + ' 2026'", "dateRangeLabel(bounds.start, bounds.end)", 'usage date label')
+        script = replace_once(script, 'Демонстрационный отчёт Sentor', 'Отчёт Sentor по системному трафику', 'usage report title')
+        script = replace_once(script, 'sentor-usage-demo', 'sentor-usage', 'usage report id')
+        script = replace_once(script, 'destinationsFor(bucket.stats)', 'destinationsFor(bucket.stats, bucket.bounds)', 'destinationsFor')
+        script = resub_once(script, r'^    render\(\);$', lambda _: init, 'usage init')
     else:
         start = script.index('    const demoNow ='); end = script.index('    function badge')
         script = script[:start] + data + script[end:]
         script = handler_replace(script, 'mark-visible', "    $('mark-visible').addEventListener('click', markVisible);")
-        script = script.replace("$('rule-form').addEventListener('submit', event => {", "$('rule-form').addEventListener('submit', async event => {")
+        script = replace_once(script, "$('rule-form').addEventListener('submit', event => {", "$('rule-form').addEventListener('submit', async event => {", 'rule form submit')
         start = script.index('      if (editingRuleId) rules[')
         end = script.index("    $('rule-list').addEventListener", start)
         script = script[:start] + "      await submitRule(rule);\n    });\n" + script[end:]
-        script = script.replace("if (toggle) { const rule = ruleById(toggle.dataset.toggle); rule.enabled = !rule.enabled; render(); }", "if (toggle) toggleRule(toggle.dataset.toggle);")
-        script = script.replace("$('pause-rules').addEventListener('click', () => { rulesPaused = !rulesPaused; render(); });", "$('pause-rules').addEventListener('click', pauseRules);")
-        script = re.sub(r'^    render\(\);$', lambda _: init, script, flags=re.M)
+        script = replace_once(script, "if (toggle) { const rule = ruleById(toggle.dataset.toggle); rule.enabled = !rule.enabled; render(); }", "if (toggle) toggleRule(toggle.dataset.toggle);", 'rule toggle')
+        script = replace_once(script, "$('pause-rules').addEventListener('click', () => { rulesPaused = !rulesPaused; render(); });", "$('pause-rules').addEventListener('click', pauseRules);", 'pause rules')
+        script = resub_once(script, r'^    render\(\);$', lambda _: init, 'alerts init')
         script = script.replace("`12 декабря · ${clock(simulationTime)} · демоданные`", "`${dateLabel(Date.now())} · ${clock(Date.now())} · системный сборщик`")
         script = script.replace('`${app.name} · ${app.pid}`', '`${app.name} · ${event.pid || "—"}`')
         script = script.replace('${app.host}:443', '${escapeHtml(event.host || "Не определено")}')
@@ -90,15 +142,22 @@ for view, filename in DESIGNS.items():
     # Reuse Intl formatters instead of constructing thousands during a report render.
     script = re.sub(r"const number = .*?;\s*$", "const number = (value, digits = 1) => TrafficLive.number(value, digits);", script, flags=re.M)
     # Process names and host names are external data, including inside tooltips.
-    script = re.sub(r'\$\{([\w.]+\.(?:name|title|host|protocol|route))\}', r'${escapeHtml(\1)}', script)
+    escape_pattern = r'\$\{([\w.]+\.(?:name|title|host|protocol|route))\}'
+    script = re.sub(escape_pattern, r'${escapeHtml(\1)}', script)
+    if re.search(escape_pattern, script):
+        raise ValueError('Unescaped external value interpolation left in ' + view)
     script = script.replace(' / allDown *', ' / Math.max(allDown, .000001) *').replace(' / stats[0].down *', ' / Math.max(stats[0].down, .000001) *')
     script = script.replace('демоданные', 'системные данные').replace('Демоданные', 'Системные данные')
     script = script.replace('Демонстрационный отчёт экспортирован в CSV', 'Отчёт экспортирован в CSV')
     script = script.replace('destination.apps.map(item => item.app.title)', 'destination.apps.map(item => escapeHtml(item.app.title))')
     script = script.replace('</div>`; return;', '</div>`;\n        return;')
     for element in ['app-list', 'event-feed', 'rule-list', 'event-detail', 'ranking', 'destinations', 'destination-detail', 'history-bars', 'mix-legend']:
+        direct = re.compile(r"^[ \t]*\$\('" + element + r"'\)\.innerHTML = ", re.M)
+        had = direct.search(script)
         script = re.sub(r"^([ \t]*)\$\('" + element + r"'\)\.innerHTML = (.*\.map\(.*=> \{[\s\S]*?^      \}\)\.join.*);$", lambda m: m[1] + "T.sync($('" + element + "'), " + m[2] + ");", script, flags=re.M)
         script = re.sub(r"^(\s*)\$\('" + element + r"'\)\.innerHTML = (.*);$", lambda m: m[1] + "T.sync($('" + element + "'), " + m[2] + ");", script, flags=re.M)
+        if had and direct.search(script):
+            raise ValueError(f'innerHTML for {element} was not converted to T.sync in {view}')
     script = re.sub(r'^    // (?:Автономн.*|Самостоятельный HTML.*|Никаких сетевых.*|Объёмы хранятся.*|TEST-NET.*|Все значения.*|Макет не подключается.*)\n', '', script, flags=re.M)
     # Inline presentation logic becomes an isolated file; HTML contains no data.
     script = "(() => {\n" + script + "\n})();\n"
@@ -106,6 +165,8 @@ for view, filename in DESIGNS.items():
     document = document.split('<script>', 1)[0] + f'<script src="./live.js"></script>\n<script src="./{view}.js"></script>\n</body>\n</html>\n'
     document = document.replace('</head>', '<link rel="stylesheet" href="./live.css">\n</head>')
     document = re.sub(r'<button\b[^>]*\bid="theme-toggle"[^>]*>.*?</button>', '', document, flags=re.S)
+    if 'id="theme-toggle"' in document:
+        raise ValueError('Theme toggle button was not removed from ' + view)
     if view == 'usage':
         document = document.replace('<div id="ranking"></div>', '<div id="ranking"></div><div id="ranking-pages" class="usage-pages" aria-label="Страницы приложений"></div>')
         document = document.replace('<div class="sidebar-note">', '<div id="sidebar-pages" class="usage-pages" aria-label="Страницы списка приложений"></div><div class="sidebar-note">')

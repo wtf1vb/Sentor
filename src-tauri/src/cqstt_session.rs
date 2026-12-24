@@ -11,7 +11,7 @@
 //   → CONFIG (TUNCONF ip:dns) → маршруты: bypass сервера/VK/TURN, split
 //     0.0.0.0/1+128.0.0.0/1 через TUN, v6-guard ::/1+8000::/1, DNS адаптера, NRPT
 //   → STOP по stdin, ожидание 10 с, kill; очистка маршрутов/NRPT при любом исходе.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -39,8 +39,8 @@ const BYPASS_CIDRS: &[&str] = &[
     "87.240.0.0/16", "93.186.224.0/19", "95.142.192.0/20", "95.213.0.0/18",
     "94.100.176.0/20", "217.20.144.0/20", "217.69.128.0/20", "185.6.244.0/22",
 ];
-const NRPT_DISPLAY: &str = "CSQTT DNS";
-const NRPT_COMMENT: &str = "CSQTT_MANAGED";
+pub(crate) const NRPT_DISPLAY: &str = "CSQTT DNS";
+pub(crate) const NRPT_COMMENT: &str = "CSQTT_MANAGED";
 const EVENT_PREFIX: &str = "__CSQTT_EVENT__|";
 
 // ---------- глобальное состояние ----------
@@ -98,6 +98,20 @@ static HANDLES: Mutex<SessionHandles> = Mutex::new(SessionHandles {
     bypass: Vec::new(),
     job: None,
 });
+
+// Сериализует уборку wintun-адаптера с запуском новой сессии.
+// ПОРЯДОК ЗАХВАТА: ADAPTER_CLEANUP → CQSTT (никогда наоборот).
+// delete_session_adapter() пишет в лог через cqstt_log_add (тот же CQSTT) и
+// делает секундные PowerShell/Wintun-вызовы, поэтому вызывать его под CQSTT
+// нельзя: std::sync::Mutex не реентерабелен → вечный самодедлок при любом
+// завершении сессии. connect() берёт этот замок перед CQSTT, чтобы новая
+// сессия не стартовала, пока адаптер прошлой ещё сносится.
+static ADAPTER_CLEANUP: Mutex<()> = Mutex::new(());
+
+// Единый порядок старта TUN-туннелей (CSQTT/WDTT): оба connect() берут этот
+// замок ДО своих мьютексов. Иначе cqstt::connect (CQSTT → WDTT) и
+// wdtt::connect (WDTT → CQSTT) взаимно ждали друг друга (ABBA-дедлок).
+pub(crate) static TUNNEL_START: Mutex<()> = Mutex::new(());
 
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
@@ -330,6 +344,21 @@ fn route_delete(network: &str, mask: &str) {
     let _ = run_hidden("route", &["delete", network, "mask", mask]);
 }
 
+// route_add_force — добавить маршрут, пересоздав его при конфликте. Bypass-
+// маршруты сервера/VK/TURN живут в системе и после краха приложения, а
+// HANDLES.bypass помнит только текущий процесс → startup_cleanup их не видит.
+// Без этого `route add` возвращал «object already exists» и connect падал на
+// каждом запуске, пока маршрут не удалишь вручную/ребутом.
+fn route_add_force(network: &str, mask: &str, gw: &str, ifindex: u32) -> Result<(), String> {
+    match route_add(network, mask, gw, ifindex) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            route_delete(network, mask);
+            route_add(network, mask, gw, ifindex)
+        }
+    }
+}
+
 // NRPT: все домены через DNS туннеля (порт installManagedNRPT из Go)
 
 // запоминаем выданный сервером DNS: после force-kill правило может остаться
@@ -397,7 +426,11 @@ fn adapter_index_once(name: &str) -> Option<u32> {
         if size == 0 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
+        // Vec<u8> даёт выравнивание 1, а каст в *mut IP_ADAPTER_ADDRESSES_LH
+        // требует выравнивания структуры (формально UB). Vec<u64> гарантирует
+        // align 8, которого достаточно.
+        let words = (size as usize + std::mem::size_of::<u64>() - 1) / std::mem::size_of::<u64>();
+        let mut buf: Vec<u64> = vec![0u64; words];
         let rc = GetAdaptersAddresses(
             0,
             0,
@@ -477,6 +510,9 @@ struct ServerRelay {
     session: Arc<wintun::Session>,
     // ключ — локальный порт ядра; сокет релея живёт на физическом IP
     sockets: Mutex<HashMap<u16, Arc<UdpSocket>>>,
+    // порты, для которых bind уже провалился: не пытаемся и не логируем на
+    // КАЖДЫЙ пакет ядра (раньше спамило лог, пока не появится рабочий сокет)
+    failed: Mutex<HashSet<u16>>,
 }
 
 impl ServerRelay {
@@ -489,6 +525,7 @@ impl ServerRelay {
             closing,
             session,
             sockets: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashSet::new()),
         }
     }
 
@@ -519,6 +556,10 @@ impl ServerRelay {
             if let Some(s) = m.get(&core_port) {
                 return Some(s.clone());
             }
+        }
+        // bind уже проваливался для этого порта — молча дропаем без повторов
+        if self.failed.lock().unwrap_or_else(|e| e.into_inner()).contains(&core_port) {
+            return None;
         }
         let mut m = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = m.get(&core_port) {
@@ -557,6 +598,7 @@ impl ServerRelay {
                 Some(s)
             }
             Err(e) => {
+                self.failed.lock().unwrap_or_else(|e| e.into_inner()).insert(core_port);
                 cqstt_log_add("ERROR", &format!("релей к серверу: сокет на {} не создан: {}", phys, e));
                 None
             }
@@ -882,6 +924,11 @@ fn build_bridge(
         let on_fail = on_fail.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 65536];
+            // read-timeout: без него закрытие Bridge::close() (только shutdown
+            // wintun-сессии) не будило этот поток в recv() навсегда, и он держал
+            // Arc<Session>, UDP-сокет и стек до конца процесса. Та же схема,
+            // что у ServerRelayReader.
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
             loop {
                 if closing.load(Ordering::SeqCst) {
                     return;
@@ -901,6 +948,9 @@ fn build_bridge(
                             Err(_) => continue,
                         }
                     }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
                     Err(_) => {
                         if !closing.load(Ordering::SeqCst) {
                             on_fail("UDP-мост: соединение с ядром разорвано".into());
@@ -1030,11 +1080,27 @@ fn setup_routing(tun_ip: &str, tun_dns: &str) -> Result<(), String> {
         run_hidden("route", &["add", prefix, "mask", "128.0.0.0", tun_ip, "metric", "1", "if", &ifarg])
             .map_err(|e| format!("split-маршрут {}: {}", prefix, e))?;
     }
-    // v6-guard: ::/1 и 8000::/1 в TUN (иначе v6-трафик утечёт мимо туннеля)
+    // v6-guard: ::/1 и 8000::/1 в TUN (иначе v6-трафик утечёт мимо туннеля).
+    // Ошибки НЕ глотаем: без этих маршрутов IPv6 уходит напрямую через
+    // провайдера, а пользователь видел бы «установлены».
+    let mut v6_ok = true;
     for prefix in ["::/1", "8000::/1"] {
-        let _ = run_hidden("netsh", &["interface", "ipv6", "add", "route", prefix, TUN_NAME, "metric=1", "store=active"]);
+        if let Err(e) = run_hidden("netsh", &["interface", "ipv6", "add", "route", prefix, TUN_NAME, "metric=1", "store=active"]) {
+            v6_ok = false;
+            cqstt_log_add(
+                "WARN",
+                &format!("v6-guard {} не установлен: {} — IPv6-трафик может утечь мимо туннеля", prefix, e),
+            );
+        }
     }
-    cqstt_log_add("INFO", "split-маршруты и v6-guard установлены");
+    cqstt_log_add(
+        "INFO",
+        if v6_ok {
+            "split-маршруты и v6-guard установлены"
+        } else {
+            "split-маршруты установлены; v6-guard с ошибками (см. WARN выше)"
+        },
+    );
 
     // DNS: адаптер TUN + NRPT
     run_hidden("netsh", &["interface", "ipv4", "set", "dnsservers", &format!("name={}", TUN_NAME), "static", tun_dns, "primary"])
@@ -1092,7 +1158,7 @@ fn clear_bypass_routes() {
 }
 
 fn route_bypass_host(ip: &str, gw: &str, phys_if: u32) {
-    if route_add(ip, "255.255.255.255", gw, phys_if).is_ok() {
+    if route_add_force(ip, "255.255.255.255", gw, phys_if).is_ok() {
         // трекинг для clear_bypass_routes: раньше TURN-хосты добавлялись
         // «в никуда» и оставались в таблице до ребута
         HANDLES
@@ -1254,13 +1320,22 @@ fn session_worker(
             let mut r = r;
             let mut buf: Vec<u8> = Vec::new();
             let mut chunk = [0u8; 4096];
+            // строка без '\n' не должна расти безгранично (внешний процесс
+            // может надуть память одной длинной строкой)
+            const MAX_LINE_BYTES: usize = 64 * 1024;
             loop {
                 if closing.load(Ordering::SeqCst) {
                     return;
                 }
                 match r.read(&mut chunk) {
                     Ok(0) => return,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > MAX_LINE_BYTES && !buf.contains(&b'\n') {
+                            let drop_n = buf.len() - MAX_LINE_BYTES;
+                            buf.drain(..drop_n);
+                        }
+                    }
                     Err(_) => return,
                 }
                 while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
@@ -1298,11 +1373,11 @@ fn session_worker(
     };
     let Some((tun_ip, tun_dns)) = config.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         if closing.load(Ordering::SeqCst) {
-            // Штатный disconnect в окне подключения: уборку выполняет
-            // disconnect-поток. Раньше эта ветка пугала ложным ERROR
-            // «сервер не выдал TUNCONF» при ручном отключении во время
-            // ожидания конфига.
-            finish_session("disconnected", None, session_tag);
+            // Штатный disconnect в окне подключения. Раньше здесь просто
+            // завершались: уже заспавненное ядро и bypass-маршруты оставались
+            // жить (порт 19000 занят до конца процесса). abort_if_closing
+            // гасит процесс, мост и маршруты идемпотентно с disconnect-потоком.
+            abort_if_closing(&closing, session_tag);
             return;
         }
         cqstt_log_add("ERROR", "сервер не выдал TUNCONF за 90 с — подключение не удалось");
@@ -1473,29 +1548,37 @@ fn stop_client_process() {
 }
 
 fn finish_session(phase: &str, error: Option<String>, session_tag: u64) {
-    let mut g = CQSTT.lock().unwrap_or_else(|e| e.into_inner());
-    if g.session != session_tag {
-        return; // сессия сменилась — не затираем чужое состояние
+    {
+        let mut g = CQSTT.lock().unwrap_or_else(|e| e.into_inner());
+        if g.session != session_tag {
+            return; // сессия сменилась — не затираем чужое состояние
+        }
+        g.running = false;
+        g.stop_requested = false;
+        g.state.phase = phase.into();
+        g.state.running = false;
+        g.state.since = 0;
+        g.state.stage = 0;
+        // счётчики сессии обнуляем: раньше после disconnect UI показывал байты
+        // прошлой сессии до следующего подключения
+        g.state.active = 0;
+        g.state.bytes_up = 0;
+        g.state.bytes_down = 0;
+        g.state.error = error;
     }
-    g.running = false;
-    g.stop_requested = false;
-    g.state.phase = phase.into();
-    g.state.running = false;
-    g.state.since = 0;
-    g.state.stage = 0;
-    // счётчики сессии обнуляем: раньше после disconnect UI показывал байты
-    // прошлой сессии до следующего подключения
-    g.state.active = 0;
-    g.state.bytes_up = 0;
-    g.state.bytes_down = 0;
-    g.state.error = error;
-    // адаптер сессии убираем здесь же, под локом и после сверки тега: пока
-    // running не снят, новая сессия стартовать не может. Покрывает фоновое
-    // отключение и все самостоятельные завершения (смерть ядра/моста, ошибки
-    // после подъёма TUN); при синхронном disconnect() то же делает его хвост
-    delete_session_adapter();
-    drop(g);
     cqstt_emit_state();
+    // Адаптер убираем ВНЕ CQSTT: delete_session_adapter логирует через
+    // cqstt_log_add, который берёт тот же мьютекс (самодедлок), а его
+    // PowerShell/Wintun-операции блокировали бы UI на секунды.
+    // ADAPTER_CLEANUP сериализует уборку с connect(): пока держим его, новая
+    // сессия не стартует; повторная сверка running под ним отсекает случай,
+    // когда новая сессия успела начаться между отпусканием CQSTT и захватом.
+    let _ag = ADAPTER_CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
+    // отдельная привязка: временный guard из условия if отпускается явно
+    let still_idle = !CQSTT.lock().unwrap_or_else(|e| e.into_inner()).running;
+    if still_idle {
+        delete_session_adapter();
+    }
 }
 
 // ---------- публичные операции ----------
@@ -1504,6 +1587,11 @@ pub fn connect(server: &CqsttServer) -> Result<(), String> {
     let mut s = server.clone();
     normalize_server(&mut s);
     let tools = tools_dir();
+    // Порядок захвата: TUNNEL_START → ADAPTER_CLEANUP → CQSTT (см. определения).
+    // TUNNEL_START исключает одновременный старт CSQTT и WDTT (ABBA-дедлок
+    // CQSTT↔WDTT), ADAPTER_CLEANUP ждёт завершения уборки адаптера прошлой сессии.
+    let start_guard = TUNNEL_START.lock().unwrap_or_else(|e| e.into_inner());
+    let adapter_guard = ADAPTER_CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
     // guards: взаимное исключение TUN-ов
     {
         let mut g = CQSTT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1542,6 +1630,10 @@ pub fn connect(server: &CqsttServer) -> Result<(), String> {
             .ok();
         g.log_lines.clear();
     }
+    // состояние сессии зафиксировано — отпускаем порядковые замки; сама
+    // загрузка ядра/адаптера уже защищена closing-флагом и тегом сессии
+    drop(adapter_guard);
+    drop(start_guard);
     // новый флаг closing для этой сессии — кладём в HANDLES (worker и
     // disconnect() пользуются им совместно)
     let closing = Arc::new(AtomicBool::new(false));
@@ -1660,13 +1752,13 @@ fn connect_inner(tools: &Path, s: &CqsttServer) -> Result<(), String> {
         };
     if relay_params.is_none() {
         // старое поведение: bypass для IP сервера (tcp_tls-транспорт или IPv6-сервер)
-        route_add(&server_ip, "255.255.255.255", &gw, phys_if)
+        route_add_force(&server_ip, "255.255.255.255", &gw, phys_if)
             .map_err(|e| format!("bypass-маршрут сервера {}: {}", server_ip, e))?;
         route_guard.push((server_ip.clone(), "255.255.255.255".into()));
     }
     for cidr in BYPASS_CIDRS {
         if let Some((net, mask)) = split_cidr(cidr) {
-            if route_add(&net, &mask, &gw, phys_if).is_ok() {
+            if route_add_force(&net, &mask, &gw, phys_if).is_ok() {
                 route_guard.push((net, mask));
             }
         }
@@ -1702,6 +1794,7 @@ fn connect_inner(tools: &Path, s: &CqsttServer) -> Result<(), String> {
         device_id.as_str(),
         "--vk-hash-mode",
         "manual",
+        // CQSTT работает только в режиме vkcalls (VK Teams здесь не используется)
         "--vk-auth-mode",
         "vkcalls",
         "--captcha-mode",
@@ -1772,9 +1865,18 @@ fn connect_inner(tools: &Path, s: &CqsttServer) -> Result<(), String> {
         .clone()
         .ok_or("closing-флаг сессии не установлен")?;
     let tools_buf = tools.to_path_buf();
-    let _ = std::thread::Builder::new().name("cqstt-session".into()).spawn(move || {
+    if let Err(e) = std::thread::Builder::new().name("cqstt-session".into()).spawn(move || {
         session_worker(tools_buf, session_tag, closing, gw, phys_if, relay_params, stdout, stderr);
-    });
+    }) {
+        // Поток не запустился: ядро уже зарегистрировано в HANDLES, а сессия
+        // навсегда осталась бы в фазе «connecting» без watchdog. Гасим всё.
+        let m = format!("не запустить поток сессии: {}", e);
+        cqstt_log_add("ERROR", &m);
+        stop_client_process();
+        cleanup_routing();
+        finish_session("disconnected", Some(m.clone()), session_tag);
+        return Err(m);
+    }
     Ok(())
 }
 
@@ -1865,24 +1967,32 @@ fn disconnect_internal(allowed_tag: Option<u64>) -> String {
         b.close();
     }
     cleanup_routing();
-    let mut g = CQSTT.lock().unwrap_or_else(|e| e.into_inner());
-    // адаптер — только пока сессия ещё наша. Проверка и удаление под одним
-    // локом: новая сессия не стартует, пока не снят running, — при быстром
-    // переподключении не снесём её адаптер
-    if g.session == stop_tag {
-        delete_session_adapter();
-    }
-    g.running = false;
-    g.state.phase = "disconnected".into();
-    g.state.running = false;
-    g.state.since = 0;
-    g.state.stage = 0;
-    g.state.active = 0;
-    g.state.bytes_up = 0;
-    g.state.bytes_down = 0;
-    drop(g);
+    // Состояние обновляем под CQSTT, адаптер сносим отдельно: под этим локом
+    // delete_session_adapter() самодедлочился бы (cqstt_log_add берёт CQSTT).
+    let mine = {
+        let mut g = CQSTT.lock().unwrap_or_else(|e| e.into_inner());
+        // адаптер — только пока сессия ещё наша
+        let mine = g.session == stop_tag;
+        g.running = false;
+        g.state.phase = "disconnected".into();
+        g.state.running = false;
+        g.state.since = 0;
+        g.state.stage = 0;
+        g.state.active = 0;
+        g.state.bytes_up = 0;
+        g.state.bytes_down = 0;
+        mine
+    };
     cqstt_emit_state();
     log_add("cqstt", "остановлено");
+    if mine {
+        let _ag = ADAPTER_CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
+        // сверка под ADAPTER_CLEANUP: новая сессия не стартует, пока он наш
+        let still_idle = !CQSTT.lock().unwrap_or_else(|e| e.into_inner()).running;
+        if still_idle {
+            delete_session_adapter();
+        }
+    }
     "✅ CSQTT отключён, маршруты восстановлены".into()
 }
 

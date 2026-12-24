@@ -127,7 +127,7 @@
       check('семь провайдеров в таблице', d.querySelectorAll('#modal .rank:not(.head-row)').length === 7);
       check('лучший отмечен и первым', d.querySelector('#modal .rank.best b')?.textContent === 'Cloudflare' && d.querySelector('#modal .rank:not(.head-row)') === d.querySelector('#modal .rank.best'));
       check('не ответившие — с причиной', /Mullvad DNS: DoH doh\.mullvad\.net: нет ответа/.test(text('#modal')));
-      check('у не ответивших нет задержки', /—/.test(d.querySelector('#modal .rank:not(.head-row):last-of-type').textContent));
+      check('у не ответивших нет задержки', [...d.querySelectorAll('#modal .rank:not(.head-row)')].some(row => /Mullvad DNS/.test(row.textContent) && /—/.test(row.textContent)));
       await click('#modal [data-action="best"]');
       check('применить лучший', JSON.stringify(last('DnsSetServer')?.args) === '[0,"doh",""]' && !d.querySelector('#modal').open);
       check('задержки из замера — в списке серверов', /мс/.test(text('.server[data-i="0"] .delay')) && !/мс/.test(text('.server[data-i="5"] .delay')));
@@ -164,7 +164,7 @@
       await submit('#rule-form');
       check('не-домен не уходит в приложение', count('DnsSetRule') === before && d.querySelectorAll('#modal .rule-items b').length === 2);
       type('#domain', '');
-      check('своё правило включает категорию', last('DnsState').args === undefined && window.fixture.db.profiles[0].filters[5] === true);
+      check('пустой домен не уходит, а своё правило уже включает категорию', count('DnsSetRule') === before && window.fixture.db.profiles[0].filters[5] === true);
       await click('#modal .rule-items [data-action="removeRule"]');
       check('правило удаляется по домену', JSON.stringify(last('DnsRemoveRule')?.args) === '["my-site.example"]' && d.querySelectorAll('#modal .rule-items b').length === 1);
       await click('#modal [data-action="close"]');

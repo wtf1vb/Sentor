@@ -1,6 +1,6 @@
 [package]
 name = "sentor"
-version = "1.2.0"
+version = "1.3.0"
 description = "Sentor - VPN/proxy desktop client (Rust + Tauri 2)"
 edition = "2021"
 

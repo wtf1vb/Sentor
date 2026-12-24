@@ -432,6 +432,19 @@ impl ConnManager {
         }
     }
 
+// take_reaped — вынуть дескрипторы текущего ядра из inner коротким локом.
+// Владение передаётся вызывающему: ожидания смерти идут без удержания мьютекса.
+fn take_reaped(inner: &mut ConnInner) -> ReapedCore {
+    ReapedCore {
+        child: inner.child.take(),
+        child2: inner.child2.take(),
+        stdin: inner.child_stdin.take(),
+        job: inner.job.take(),
+        job2: inner.job2.take(),
+        tun_name: inner.tun_name.clone(),
+    }
+}
+
 // stop_attempt — прерывание попытки + гашение ядер. Прежняя семантика, но
 // мьютекс берётся КРАТКО (вынимаем дескрипторы и ставим stop-флаг), а все
 // ожидания идут в reap_core БЕЗ лока — иначе stop() блокировал статус/команды.
@@ -439,17 +452,7 @@ fn stop_attempt(&self, reason: &str) {
     WARP_ACTIVE.store(false, Ordering::Relaxed);
     let (flag, r) = {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            inner.stop.take(),
-            ReapedCore {
-                child: inner.child.take(),
-                child2: inner.child2.take(),
-                stdin: inner.child_stdin.take(),
-                job: inner.job.take(),
-                job2: inner.job2.take(),
-                tun_name: inner.tun_name.clone(),
-            },
-        )
+        (inner.stop.take(), Self::take_reaped(&mut inner))
     };
     if let Some(f) = &flag {
         f.store(true, Ordering::Relaxed);
@@ -501,8 +504,18 @@ pub fn stop(&self, app: &AppHandle) {
         st: VpnSettings,
         force: bool,
     ) -> (bool, String) {
+        // Заявка на попытку ОДНИМ локом: проверка фазы, выбор поколения,
+        // stop-флаг и вынимание дескрипторов прежнего ядра атомарны. Раньше два
+        // параллельных Start (двойной клик) оба проходили проверку «starting»,
+        // вычисляли одинаковый gen, и второй гасил ядро первого; после этого
+        // оба выходили, а состояние навсегда оставалось «starting».
+        let was_active;
+        let my_gen;
+        let flag;
+        let old_flag;
+        let reaped;
         {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.state.phase == "starting" {
                 return (false, "⏳ Уже идёт подключение — подожди".to_string());
             }
@@ -524,34 +537,12 @@ pub fn stop(&self, app: &AppHandle) {
                     "⚠️ Сначала отключи CSQTT-туннель — маршруты у туннелей общие".to_string(),
                 );
             }
-        }
-        let (was_active, my_gen) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                inner.state.phase == "connected" || inner.state.phase == "starting",
-                inner.gen + 1,
-            )
-        };
-        // Гасим предыдущую попытку/подключение: ожидания смерти ядер идут БЕЗ
-        // лока (см. stop_attempt), потом коротким локом регистрируем новую.
-        self.stop_attempt("новое подключение (смена сервера/повтор)");
-        let flag;
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.gen != my_gen - 1 {
-                // Пока шли ожидания гашения, началась другая операция
-                // (Stop / ещё один Start) — не перебиваем её.
-                return (false, "⏳ Идёт другая операция — попробуй ещё раз".to_string());
-            }
-            inner.gen = my_gen;
-            // При переключении сервера старый системный прокси указывает на
-            // уже убитый порт — снимаем его до выбора новых портов.
-            if was_active {
-                let tools = self.tools();
-                sysproxy::clear_system_proxy(&tools);
-            }
+            was_active = inner.state.phase == "connected";
+            inner.gen += 1;
+            my_gen = inner.gen;
             flag = Arc::new(AtomicBool::new(false));
-            inner.stop = Some(flag.clone());
+            old_flag = inner.stop.replace(flag.clone());
+            reaped = Self::take_reaped(&mut inner);
             inner.state = crate::models::VpnConnState {
                 phase: "starting".into(),
                 step: String::new(),
@@ -564,6 +555,27 @@ pub fn stop(&self, app: &AppHandle) {
             self.set_vpn_ip("");
             let st2 = inner.state.clone();
             Self::emit_state(&app, &st2);
+        }
+        // Прежнюю попытку/подключение гасим БЕЗ лока (см. stop_attempt): ставим
+        // её stop-флаг и ждём смерти ядер на уже вынутых дескрипторах.
+        if let Some(f) = &old_flag {
+            f.store(true, Ordering::Relaxed);
+        }
+        WARP_ACTIVE.store(false, Ordering::Relaxed);
+        CORE_PID.store(0, Ordering::Relaxed);
+        self.reap_core(reaped, "новое подключение (смена сервера/повтор)");
+        // Пока шли ожидания, мог прийти Stop (новый Start отклоняется фазой
+        // starting). Если поколение сменилось — не перебиваем чужую операцию.
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.gen != my_gen {
+                return (false, "⏳ Идёт другая операция — попробуй ещё раз".to_string());
+            }
+        }
+        if was_active {
+            // При переключении сервера старый системный прокси указывает на
+            // уже убитый порт — снимаем его до выбора новых портов.
+            sysproxy::clear_system_proxy(&self.tools());
         }
         std::thread::spawn(move || {
             self.run(&app, p, core, st, flag, force);
@@ -659,15 +671,26 @@ pub fn stop(&self, app: &AppHandle) {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let cfg_path = PathBuf::from(format!("{}-{}{}", stem, nanos, ext));
-        let _cfg_guard = CfgCleanup(cfg_path.clone());
+        // Гварды конфигов живут до конца run: xray-конфиг цепочки нужен, пока
+        // живёт её ядро (раньше он удалялся в конце блока сразу после подъёма
+        // порта, while xray ещё работал). Vec: оба файла удаляются на любом
+        // выходе (stop/fail/вотчдог).
+        let mut cfg_guards = vec![CfgCleanup(cfg_path.clone())];
         // уникальное имя TUN-адаптера на сессию: зомби-адаптер прошлой сессии
         // не помешает новому инстансу
-        let tun_name = if st.tun {
-            let n = format!("sentor{:x}", nanos % 0xffffffff);
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).tun_name = n.clone();
-            n
-        } else {
-            String::new()
+        let tun_name = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.tun {
+                let n = format!("sentor{:x}", nanos % 0xffffffff);
+                inner.tun_name = n.clone();
+                n
+            } else {
+                // не-TUN попытка: не оставляем имя адаптера прошлой WARP/TUN-
+                // сессии, иначе reap_core следующей попытки ждёт исчезновения
+                // чужого адаптера до 8 с
+                inner.tun_name = String::new();
+                String::new()
+            }
         };
         let args: Vec<PathBuf>;
         let mut core_label = core.clone();
@@ -703,7 +726,9 @@ pub fn stop(&self, app: &AppHandle) {
                 self.fail_for(app, &flag, &e);
                 return;
             }
-            let _xcfg_guard = CfgCleanup(x_cfg.clone());
+            // гвард в общем списке: файл xray-цепочки переживёт этот блок и
+            // удалится только вместе с остановкой ядра
+            cfg_guards.push(CfgCleanup(x_cfg.clone()));
             self.set_step_for(app, &flag, "⏳ Запускаю ядро xray…");
             log_add("core", &format!("запуск xray · сервер {} (TUN-цепочка)", p.name));
             {
@@ -994,13 +1019,15 @@ pub fn stop(&self, app: &AppHandle) {
         } else if probe_ms > 4000 {
             msg += &format!(" ⚠️ туннель очень медленный ({} мс) — сервер перегружен или душится, попробуй другой ключ", probe_ms);
         }
+        // Настройки читаем ВНЕ мьютекса ConnInner: чтение файла под ним
+        // блокировало Stop и опрос статуса. Небольшая гонка с тумблером в UI
+        // приемлема (значение перечитывается при следующем подключении).
+        let sys_proxy = store::load_vpn_settings(&tools).system_proxy;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !Self::same_attempt(&inner, &flag) {
                 return; // отменено/заменено между пробой и фиксацией
             }
-            // Настройки читаем под мьютексом: пользователь мог выключить тумблер
-            let sys_proxy = store::load_vpn_settings(&tools).system_proxy;
             if sys_proxy {
                 if !sysproxy::set_system_proxy(&tools, &format!("127.0.0.1:{}", local_port)) {
                     // false — запись в реестр не прошла (права/политики): без
@@ -1335,6 +1362,17 @@ pub fn vpn_probe_through_proxy(local_port: i32, stop_flag: &Arc<AtomicBool>) -> 
     (false, 0, reason)
 }
 
+// response_counts — годится ли ответ докачки для подсчёта пропускной способности.
+// Страница ошибки/заглушки (4xx/5xx или 200 + HTML) не доказывает, что канал есть.
+fn response_counts(status: u16, content_type: Option<&str>) -> bool {
+    if status >= 400 {
+        return false;
+    }
+    !content_type
+        .map(|v| v.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false)
+}
+
 // throughputStress — стресс-проверка канала под нагрузкой: workers параллельных
 // докачек через один и тот же прокси.
 pub fn throughput_stress(
@@ -1373,6 +1411,22 @@ pub fn throughput_stress(
                 let resp = client.get(URLS[ui]).send();
                 match resp {
                     Ok(r) => {
+                        // Страница ошибки/заглушки (4xx/5xx или 200 + HTML)
+                        // раньше засчитывалась как пропускная способность:
+                        // ключ проходил проверку «качает» без реального канала.
+                        let status = r.status().as_u16();
+                        let content_type = r
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok());
+                        if !response_counts(status, content_type) {
+                            errs += 1;
+                            if errs >= 3 {
+                                ui += 1;
+                                errs = 0;
+                            }
+                            continue;
+                        }
                         let n = r
                             .bytes()
                             .map(|b| b.len().min(per_worker as usize) as u64)
@@ -1440,24 +1494,32 @@ pub fn vpn_core_alive() -> bool {
     // ставится в run_warp и снимается в stop_attempt).
     if WARP_ACTIVE.load(Ordering::Relaxed) {
         let pid = CORE_PID.load(Ordering::Relaxed);
-        return pid > 0 && vpn_process_alive(pid);
+        if pid <= 0 || !vpn_process_alive(pid) {
+            // ядро умерло само: не оставляем PID (ОС может его переиспользовать)
+            CORE_PID.store(0, Ordering::Relaxed);
+            return false;
+        }
+        return true;
     }
     // проверяем живость ИМЕННО запущенного нами процесса: чужой слушатель на
     // нашем порту (v2rayN/clash любят тот же 10808) не считается «нашим ядром»
     let pid = CORE_PID.load(Ordering::Relaxed);
-    if pid > 0 {
-        if !vpn_process_alive(pid) {
-            return false;
-        }
-        if port_open(vpn_local()) {
-            return true;
-        }
-        // Транзиентный отказ connect (ядро под нагрузкой, таймаут 300 мс)
-        // раньше гасил живую сессию «страховкой статуса»: вторая попытка
-        // прежде чем объявлять ядро мёртвым.
-        std::thread::sleep(Duration::from_millis(250));
-        return port_open(vpn_local());
+    if pid <= 0 {
+        // PID неизвестен — владельца порта не установить; порт сам по себе
+        // (чужой Clash/v2rayN) не доказательство живого НАШЕГО ядра
+        return false;
     }
+    if !vpn_process_alive(pid) {
+        CORE_PID.store(0, Ordering::Relaxed);
+        return false;
+    }
+    if port_open(vpn_local()) {
+        return true;
+    }
+    // Транзиентный отказ connect (ядро под нагрузкой, таймаут 300 мс)
+    // раньше гасил живую сессию «страховкой статуса»: вторая попытка
+    // прежде чем объявлять ядро мёртвым.
+    std::thread::sleep(Duration::from_millis(250));
     port_open(vpn_local())
 }
 
@@ -1857,5 +1919,18 @@ mod tests {
     fn ports_defaults_and_bounds() {
         assert!(vpn_local() > 0 && vpn_local() < 65536);
         assert!(vpn_api() > 0 && vpn_api() < 65536);
+    }
+
+    #[test]
+    fn download_response_filtering() {
+        // нормальный бинарь — считаем
+        assert!(response_counts(200, Some("application/octet-stream")));
+        assert!(response_counts(200, Some("application/zip")));
+        assert!(response_counts(206, None));
+        // страница ошибки/заглушки — нет
+        assert!(!response_counts(404, Some("text/html")));
+        assert!(!response_counts(500, None));
+        assert!(!response_counts(200, Some("text/html; charset=utf-8")));
+        assert!(!response_counts(200, Some("TEXT/HTML")));
     }
 }

@@ -207,6 +207,10 @@ fn ensure_wdtt_wg(dir: &Path) -> Result<PathBuf, String> {
 
 const RELAY_DEAD_TTL_SECS: u64 = 30 * 60; // через полчаса релею дают шанс ре-теста
 
+// Один замок на файл relays.json: раньше update и preferred держали РАЗНЫЕ
+// статические LOCK, и чтение могло увидеть частично записанный JSON.
+static RELAY_MEMORY_LOCK: Mutex<()> = Mutex::new(());
+
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct RelayMemory {
     /// Релей-хосты, выданные VK в прошлых сессиях (кандидаты).
@@ -231,8 +235,7 @@ fn unix_now() -> u64 {
 // relay_memory_update — load → правка → save под одним локом (события turn_ips
 // и RELAY-строки могут прийти почти одновременно из одного потока stdout).
 fn relay_memory_update(f: impl FnOnce(&mut RelayMemory)) {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = RELAY_MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = relay_memory_path();
     let mut mem = std::fs::read(&path)
         .ok()
@@ -290,8 +293,7 @@ fn relay_memory_note_log(msg: &str) {
 // недавно умершие (свежесняет RELAY_DEAD_TTL_SECS; умерший вернётся в список
 // через полчаса и 9-й воркер (cap 8 живых аллокаций на хост) пере-проверит его).
 fn relay_memory_preferred() -> Vec<String> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = RELAY_MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mem = std::fs::read(relay_memory_path())
         .ok()
         .and_then(|b| serde_json::from_slice::<RelayMemory>(&b).ok())
@@ -396,6 +398,23 @@ pub fn pwdtt_hash_list(s: &str) -> Vec<String> {
         }
     }
     out
+}
+
+// vk_auth_args — аргументы авторизации ядра WDTT. В режиме teams ядро само
+// получает TURN-креды через VK Teams и кэширует их в teams_cache; хеши
+// звонков при этом не передаются (пустой -vk ломал бы разбор аргументов).
+// В прежнем режиме хеши идут одним списком после -vk.
+fn vk_auth_args(teams: bool, hashes: &[String], teams_cache: &Path) -> Vec<String> {
+    if teams {
+        vec![
+            "-vk-auth-mode".into(),
+            "teams".into(),
+            "-teams-cache".into(),
+            teams_cache.to_string_lossy().into_owned(),
+        ]
+    } else {
+        vec!["-vk".into(), hashes.join(",")]
+    }
 }
 
 fn join_host_port(host: &str, port: &str) -> String {
@@ -580,6 +599,10 @@ pub fn import_link_impl(link: &str) -> Result<(String, String), String> {
 // вызывающей стороной (CRUD в commands.rs). Успех = Ok(()) → вызывающий
 // показывает «⏳ Подключаюсь: {server.name}».
 pub fn connect(server: &PwdttServer) -> Result<(), String> {
+    // Единый порядок старта TUN-туннелей с CSQTT (cqstt_session::TUNNEL_START):
+    // без него cqstt::connect (CQSTT → WDTT) и этот (WDTT → CQSTT) взаимно
+    // ждали друг друга (ABBA-дедлок при одновременном старте).
+    let start_guard = crate::cqstt_session::TUNNEL_START.lock().unwrap_or_else(|e| e.into_inner());
     let sess = {
         let mut g = WDTT.lock().unwrap_or_else(|e| e.into_inner());
         if g.running {
@@ -597,10 +620,14 @@ pub fn connect(server: &PwdttServer) -> Result<(), String> {
         g.session += 1;
         g.session
     };
+    drop(start_guard);
     let fail = |msg: String| -> String {
         {
             let mut g = WDTT.lock().unwrap_or_else(|e| e.into_inner());
             g.running = false;
+            // лог-файл закрываем: иначе pwdtt_log_add писал в session.log
+            // вне сессии до следующего connect
+            g.log_file = None;
             g.state = PwdttStatusInfo {
                 running: false,
                 phase: "disconnected".into(),
@@ -617,42 +644,50 @@ pub fn connect(server: &PwdttServer) -> Result<(), String> {
         msg
     };
 
-    // Валидация сервера
     let hashes = pwdtt_hash_list(&server.hashes);
-    if hashes.is_empty() {
-        return Err(fail("⚠️ В сервере нет хешей VK — добавь хотя бы один".into()));
-    }
-    // Хеш VK-звонка регистрозависим: старый импорт приводил его к нижнему
-    // регистру, и испорченное значение оставалось в pwdtt.json — VK отвечал
-    // 954 «Invalid join link» на каждом подключении, хотя код уже правильный.
-    // Печатаем хеши в консоль WDTT, чтобы регистр был виден сразу, и
-    // предупреждаем, если хеш выглядит стёртым (ни одной заглавной буквы).
-    for (i, h) in hashes.iter().enumerate() {
-        pwdtt_log_add(
-            "INFO",
-            &format!("[APP] Хеш {}/{} ({} симв.): {}", i + 1, hashes.len(), h.len(), h),
-        );
-        if h.len() >= 32 && !h.chars().any(|c: char| c.is_ascii_uppercase()) {
-            pwdtt_log_add(
-                "WARN",
-                &format!(
-                    "[APP] Хеш {}/{} целиком в нижнем регистре — похоже, регистр стёрла старая версия при импорте. Удали сервер в списке и добавь заново из буфера (или вставь хеш в поле вручную с правильным регистром)",
-                    i + 1,
-                    hashes.len()
-                ),
-            );
-        }
-    }
 
     let Some(a) = app() else {
         return Err(fail("❌ AppHandle не установлен (wdtt_session::set_app_handle)".into()));
     };
     let state = a.state::<Arc<crate::state::AppState>>();
     let tools = state.tools();
-    let vk_cookie = match crate::vk_account::load_session_cookie(&tools) {
-        Ok(cookie) => cookie,
-        Err(e) => return Err(fail(format!("❌ VK: {}", e))),
-    };
+    // Способ получения доступа: "teams" берёт TURN-креды через VK Teams и
+    // обходится без хешей звонков VK; остальное — прежний путь по ссылкам.
+    let teams = store::load_vpn_settings(&tools).wdtt_teams();
+    if !teams {
+        // Валидация сервера
+        if hashes.is_empty() {
+            return Err(fail("⚠️ В сервере нет хешей VK — добавь хотя бы один".into()));
+        }
+        // Хеш VK-звонка регистрозависим: старый импорт приводил его к нижнему
+        // регистру, и испорченное значение оставалось в pwdtt.json — VK отвечал
+        // 954 «Invalid join link» на каждом подключении, хотя код уже правильный.
+        // Печатаем хеши в консоль WDTT, чтобы регистр был виден сразу, и
+        // предупреждаем, если хеш выглядит стёртым (ни одной заглавной буквы).
+        for (i, h) in hashes.iter().enumerate() {
+            pwdtt_log_add(
+                "INFO",
+                &format!("[APP] Хеш {}/{} ({} симв.): {}", i + 1, hashes.len(), h.len(), h),
+            );
+            if h.len() >= 32 && !h.chars().any(|c: char| c.is_ascii_uppercase()) {
+                pwdtt_log_add(
+                    "WARN",
+                    &format!(
+                        "[APP] Хеш {}/{} целиком в нижнем регистре — похоже, регистр стёрла старая версия при импорте. Удали сервер в списке и добавь заново из буфера (или вставь хеш в поле вручную с правильным регистром)",
+                        i + 1,
+                        hashes.len()
+                    ),
+                );
+            }
+        }
+    }
+
+    if teams {
+        // В режиме VK Teams личный аккаунт VK не нужен.
+        pwdtt_log_add("INFO", "VK-авторизация: VK Teams (хеши звонков не нужны)");
+    } else {
+        pwdtt_log_add("INFO", "VK-авторизация: анонимный режим");
+    }
 
     {
         let mut g = WDTT.lock().unwrap_or_else(|e| e.into_inner());
@@ -686,14 +721,20 @@ pub fn connect(server: &PwdttServer) -> Result<(), String> {
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "unknown".into());
-    let workers_s = server.workers.max(0).to_string();
+    // workers из UI/сохранённого сервера не нормализуется (pwdtt_normalize_server
+    // зовётся только при импорте ссылки): 0 или 999999 уходили ядру как есть.
+    // Ограничиваем тем же диапазоном, что и нормализация ссылки.
+    let workers = {
+        let w = if server.workers <= 0 { 18 } else { server.workers.min(72) };
+        w - w % 9
+    };
+    let workers_s = workers.max(9).to_string();
     let captcha_mode = server.captcha_mode.clone().unwrap_or_else(|| "auto".into());
     let obfs = server.obfs_mode.clone().unwrap_or_else(|| "audio".into());
     // канал клиент↔TURN: Go-ядро WDTT исторически работает по TCP-аллокациям
     // (default tcp), udp — выбор в UI. fingerprint ядро не принимает — он
     // относится к VK-HTTP клиента ядра, там свой профиль.
     let turn_transport = if server.turn_tcp.unwrap_or(false) { "tcp" } else { "udp" };
-    let hashes_arg = hashes.join(",");
 
     // Лог сессии открываем ДО старта ядра: чистая вкладка логов даже при
     // провальном connect (раньше clear шёл только после успешного старта,
@@ -726,23 +767,11 @@ pub fn connect(server: &PwdttServer) -> Result<(), String> {
     };
 
     let mut cmd = std::process::Command::new(&core_exe);
-    // Keep the DPAPI-protected session in Sentor's store. The core receives it
-    // only in its process environment and chooses cookie auth for this run.
-    cmd.env_remove("WDTT_VK_COOKIE_HEADER")
-        .env("WDTT_VK_USE_COOKIES", if vk_cookie.is_some() { "1" } else { "0" });
-    if let Some(cookie) = vk_cookie.as_deref() {
-        cmd.env("WDTT_VK_COOKIE_HEADER", cookie);
-        pwdtt_log_add("INFO", "VK-авторизация: личный аккаунт");
-    } else {
-        pwdtt_log_add("INFO", "VK-авторизация: анонимный режим");
-    }
     cmd.args([
         "-peer",
         server.peer.as_str(),
         "-password",
         server.password.as_str(),
-        "-vk",
-        hashes_arg.as_str(),
         "-listen",
         PWDTT_CORE_LISTEN,
         "-device-id",
@@ -757,8 +786,12 @@ pub fn connect(server: &PwdttServer) -> Result<(), String> {
         "wg",
         "-turn-transport",
         turn_transport,
-    ])
-    .current_dir(paths::pwdtt_dir(&tools))
+    ]);
+    // Авторизация ядра: в режиме teams хеши не передаём вовсе (пустая строка
+    // после -vk ломала бы разбор аргументов), кэш кредов лежит рядом с pwdtt.json.
+    let teams_cache = paths::pwdtt_dir(&tools).join("teams_creds.json");
+    cmd.args(vk_auth_args(teams, &hashes, &teams_cache))
+        .current_dir(paths::pwdtt_dir(&tools))
     .creation_flags(0x08000000) // CREATE_NO_WINDOW
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
@@ -833,6 +866,33 @@ pub fn connect(server: &PwdttServer) -> Result<(), String> {
     Ok(())
 }
 
+// read_line_capped — читает строку до '\n', но не более cap байт; хвост
+// длинной строки дочитывается и отбрасывается, чтобы память не росла.
+// Возвращает Ok(false) в конце потока.
+fn read_line_capped<R: BufRead>(r: &mut R, out: &mut Vec<u8>, cap: usize) -> std::io::Result<bool> {
+    out.clear();
+    let mut any = false;
+    loop {
+        let available = r.fill_buf()?;
+        if available.is_empty() {
+            return Ok(any);
+        }
+        any = true;
+        let (take, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        if out.len() < cap {
+            let room = cap - out.len();
+            out.extend_from_slice(&available[..take.min(room)]);
+        }
+        r.consume(take);
+        if done {
+            return Ok(true);
+        }
+    }
+}
+
 // core_session_worker — stdout wdtt-core.exe (JSON-строки) → состояние + логи.
 // sess — поколение сессии: события устаревшей сессии только осушаются,
 // без побочных эффектов.
@@ -842,10 +902,20 @@ fn core_session_worker(
     sess: u64,
     turn_ips: Arc<Mutex<Vec<String>>>,
 ) {
-    let reader = BufReader::new(stdout);
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        let line = line.trim().trim_end_matches('\r').trim();
+    let mut reader = BufReader::new(stdout);
+    let mut raw: Vec<u8> = Vec::new();
+    // Строка ядра: читаем с лимитом и через lossy-UTF8. `lines()` на невалидном
+    // UTF-8 возвращал ошибку → break → ядро считалось завершившимся (и через
+    // 1.5 с убивалось), а без лимита одна гигантская строка раздувала память.
+    const MAX_CORE_LINE: usize = 64 * 1024;
+    loop {
+        match read_line_capped(&mut reader, &mut raw, MAX_CORE_LINE) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(_) => break,
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let line = text.trim().trim_end_matches('\r').trim();
         if line.is_empty() {
             continue;
         }
@@ -914,13 +984,15 @@ fn core_session_worker(
             proc.kill_force();
         }
     }
-    pwdtt_wg_teardown();
     let current = {
         let mut g = WDTT.lock().unwrap_or_else(|e| e.into_inner());
         let current = g.session == sess;
         if current {
             g.running = false;
             g.core = None;
+            // сброс флага остановки: он ставится disconnect()/shutdown() и
+            // иначе переживал сессию, отменяя следующее подключение
+            g.stop_requested = false;
             g.state.phase = "disconnected".into();
             g.state.since = 0;
             g.state.active = 0;
@@ -929,8 +1001,13 @@ fn core_session_worker(
         current
     };
     if !current {
+        // устаревшая сессия: её туннель уже не наш (снять его могла бы
+        // финализация текущей) — ничего не трогаем
         return;
     }
+    // teardown только для ТЕКУЩЕЙ сессии: раньше он вызывался до сверки тега
+    // и мог снять туннель уже новой сессии
+    pwdtt_wg_teardown();
     pwdtt_emit_state();
     log_add("pwdtt", "туннель остановлен");
 }
@@ -978,7 +1055,7 @@ fn handle_core_event(
             }
             let ips = turn_ips.lock().map(|g| g.clone()).unwrap_or_default();
             pwdtt_log_add("INFO", "[WG] Применение конфига...");
-            match pwdtt_wg_apply(data, &ips) {
+            match pwdtt_wg_apply(data, &ips, sess) {
                 Err(e) => {
                     pwdtt_log_add("ERROR", &format!("[WG] Ошибка: {}", e));
                     // ошибка не глушит ядро: фаза «disconnected», ядро ретраит
@@ -1088,16 +1165,19 @@ pub fn running() -> bool {
 
 // PwdttDisconnect — снять интерфейс и погасить ядро.
 pub fn disconnect() -> String {
-    let (running, proc) = {
+    let proc = {
         let mut g = WDTT.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.running {
+            // НЕ ставим stop_requested у неактивной сессии: флаг никто не
+            // сбрасывал при завершении, и следующее подключение сразу
+            // отменялось («⏹ Запуск отменён» на первом же connect).
+            return "WDTT и так не запущен".into();
+        }
         // Флаг на окно старта: если connect ещё не дошёл до регистрации ядра,
         // сам он увидит stop_requested и погасит свежезапущенное ядро.
         g.stop_requested = true;
-        (g.running, g.core.clone())
+        g.core.clone()
     };
-    if !running {
-        return "WDTT и так не запущен".into();
-    }
     pwdtt_wg_teardown();
     if let Some(p) = &proc {
         // stdin {"cmd":"stop"} — ядро глушит воркеры и закрывает stdout,
@@ -1123,10 +1203,19 @@ fn extract_captcha_token(input: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
+    // to_ascii_lowercase, а НЕ to_lowercase: ASCII-регистр меняется без смены
+    // байтовой длины, поэтому индексы в копии валидны для оригинала. У
+    // to_lowercase 'İ' (2 байта) превращается в "i̇" (3 байта) → срез паниковал.
+    let low = s.to_ascii_lowercase();
     let extract = |key: &str| -> Option<String> {
-        let low = s.to_lowercase();
-        let pat = format!("{}=", key.to_lowercase());
-        let idx = low.find(&pat)?;
+        let pat = format!("{}=", key.to_ascii_lowercase());
+        // параметр ищем по границе (?key=, &key=, #key= или начало строки):
+        // иначе token= находился внутри session_token=/captcha_token= и в ядро
+        // уходил чужой токен
+        let idx = low
+            .match_indices(&pat)
+            .map(|(i, _)| i)
+            .find(|&i| i == 0 || matches!(low.as_bytes()[i - 1], b'?' | b'&' | b'#'))?;
         let rest = &s[idx + pat.len()..];
         let end = rest.find(|c| c == '&' || c == '#').unwrap_or(rest.len());
         let v = &rest[..end];
@@ -1286,13 +1375,29 @@ fn wg_log(msg: &str) {
     pwdtt_log_add("INFO", &format!("[WG] {}", msg));
 }
 
+// session_active — сессия sess ещё текущая и не остановлена.
+fn session_active(sess: u64) -> bool {
+    let g = WDTT.lock().unwrap_or_else(|e| e.into_inner());
+    g.running && !g.stop_requested && g.session == sess
+}
+
+// session_current — сессия sess не заменена новой (running/stop не важны).
+fn session_current(sess: u64) -> bool {
+    WDTT.lock().unwrap_or_else(|e| e.into_inner()).session == sess
+}
+
 // pwdtt_wg_apply — поднять туннель: подход PWDTT-десктопа (backend/win_wg.go)
 // 1-в-1: вшитый wdtt-wg.exe поднимает userspace WireGuard + wintun В СВОЁМ
 // процессе, маршруты/netsh руками, endpoint 127.0.0.1:19001 (локальный релей
 // wdtt-core). БЕЗ sing-box: его route.auto_detect_interface привязывал udp6-бинд
 // wireguard к физическому адаптеру (ms_tcpip6 выключен) — бинд умирал, handshake
 // не уходил. У wireguard-go bind без привязки — udp6-сокет создаётся всегда.
-fn pwdtt_wg_apply(conf: &str, turn_ips: &[String]) -> Result<(), String> {
+fn pwdtt_wg_apply(conf: &str, turn_ips: &[String], sess: u64) -> Result<(), String> {
+    // Поколение сессии: устаревший поток stdout не должен поднимать/сносить
+    // туннель поверх новой сессии (stop_requested сбрасывается новым connect).
+    if !session_active(sess) {
+        return Err("сессия уже не активна".into());
+    }
     {
         let mut g = PWDTT_WG.lock().unwrap_or_else(|e| e.into_inner());
         pwdtt_wg_teardown_locked(&mut g);
@@ -1324,6 +1429,21 @@ fn pwdtt_wg_apply(conf: &str, turn_ips: &[String]) -> Result<(), String> {
         let ip = ip.trim();
         if !ip.is_empty() && !ip.contains(':') {
             excludes.push(format!("{}/32", ip));
+        }
+    }
+    // VK Teams: его хосты (u.myteam.vmailru.net → 178.237.x) не входят в VK-CIDR
+    // выше. Без исключения запрос за кредами уходит в туннель и висит до
+    // таймаута (18 с), поэтому маршрут держим напрямую через физшлюз.
+    if crate::store::load_vpn_settings(&tools).wdtt_teams() {
+        use std::net::ToSocketAddrs;
+        for host in ["u.myteam.vmailru.net", "myteam.mail.ru"] {
+            if let Ok(addrs) = (host, 443u16).to_socket_addrs() {
+                for addr in addrs {
+                    if let std::net::SocketAddr::V4(v4) = addr {
+                        excludes.push(format!("{}/32", v4.ip()));
+                    }
+                }
+            }
         }
     }
     excludes.extend(PWDTT_EXCLUDE_CIDRS.iter().map(|s| s.to_string()));
@@ -1371,10 +1491,13 @@ fn pwdtt_wg_apply(conf: &str, turn_ips: &[String]) -> Result<(), String> {
     // Ждём TUN-адаптер (до 15 с) и следим, что sing-box не упал на старте
     let mut iface_up = false;
     for _ in 0..100 {
-        // disconnect/shutdown в окне ожидания TUN: глушим свежий sing-box сразу,
-        // а не через 15 с по истечении ожидания интерфейса
-        if { let g = WDTT.lock().unwrap_or_else(|e| e.into_inner()); g.stop_requested } {
-            pwdtt_wg_teardown();
+        // disconnect/shutdown в окне ожидания TUN: глушим свежий туннель сразу,
+        // а не через 15 с. Сверяем ПОКОЛЕНИЕ сессии: если она уже заменена
+        // новой, её туннель не трогаем.
+        if !session_active(sess) {
+            if session_current(sess) {
+                pwdtt_wg_teardown();
+            }
             return Err("остановлено во время подключения (disconnect)".into());
         }
         // проверка под коротким локом; teardown — уже ПОСЛЕ его снятия
@@ -1418,6 +1541,13 @@ fn pwdtt_wg_apply(conf: &str, turn_ips: &[String]) -> Result<(), String> {
     }
     // дать wireguard handshake дожать (как runWarp в conn.rs)
     std::thread::sleep(Duration::from_millis(1500));
+    // за 1.5 с сессию могли остановить/заменить: тогда не рапортуем «поднят»
+    if !session_active(sess) {
+        if session_current(sess) {
+            pwdtt_wg_teardown();
+        }
+        return Err("остановлено во время подключения (disconnect)".into());
+    }
     wg_log(&format!("Туннель {} поднят (wdtt-wg userspace wireguard)", PWDTT_IFACE));
     Ok(())
 }
@@ -1506,6 +1636,26 @@ mod tests {
     }
 
     #[test]
+    fn vk_auth_args_modes() {
+        let cache = Path::new("D:/NetTools/wdtt/teams_creds.json");
+        // teams: флаги режима и кэша, хешей нет вовсе
+        assert_eq!(
+            vk_auth_args(true, &[], cache),
+            vec![
+                "-vk-auth-mode".to_string(),
+                "teams".to_string(),
+                "-teams-cache".to_string(),
+                "D:/NetTools/wdtt/teams_creds.json".to_string()
+            ]
+        );
+        // прежний режим: хеши одним списком после -vk
+        assert_eq!(
+            vk_auth_args(false, &["abc".to_string(), "def".to_string()], cache),
+            vec!["-vk".to_string(), "abc,def".to_string()]
+        );
+    }
+
+    #[test]
     fn hash_list_normalizes_urls() {
         // полный URL ссылки звонка → чистый хеш; кавычки/скобки обрезаются.
         // РЕГИСТР СОХРАНЯЕТСЯ: хеш VK-звонка регистрозависим (lowercase давал
@@ -1539,6 +1689,48 @@ mod tests {
         // не URL и не токен-строка — как есть
         assert_eq!(extract_captcha_token("просто строка"), "просто строка");
         assert_eq!(extract_captcha_token("   "), "");
+    }
+
+    #[test]
+    fn captcha_token_ignores_nested_keys_and_unicode() {
+        // token= внутри session_token= не должен подменять success_token
+        assert_eq!(
+            extract_captcha_token("https://x/?session_token=abc&token=real"),
+            "real"
+        );
+        // только session_token=: не считаем его токеном, отдаём строку как есть
+        assert_eq!(
+            extract_captcha_token("https://x/?session_token=abc"),
+            "https://x/?session_token=abc"
+        );
+        // не-ASCII перед параметром не должен паниковать (ascii-lowercase)
+        assert_eq!(extract_captcha_token("İ?token=ok"), "ok");
+    }
+
+    #[test]
+    fn hash_list_no_panic_on_unicode_case_fold() {
+        // 'İ' при to_lowercase менял байтовую длину → срез паниковал
+        assert_eq!(pwdtt_hash_list("İİ/call/join/AbC"), vec!["AbC"]);
+    }
+
+    #[test]
+    fn read_line_capped_limits_long_line() {
+        let mut r = std::io::BufReader::new(&b"short\n"[..]);
+        let mut out = Vec::new();
+        assert!(read_line_capped(&mut r, &mut out, 1024).unwrap());
+        assert_eq!(out, b"short\n");
+        assert!(!read_line_capped(&mut r, &mut out, 1024).unwrap());
+
+        // строка длиннее cap: в out не больше cap, хвост дочитан и отброшен
+        let mut data = vec![b'x'; 5000];
+        data.push(b'\n');
+        data.extend_from_slice(b"next\n");
+        let mut r = std::io::BufReader::new(&data[..]);
+        let mut out = Vec::new();
+        assert!(read_line_capped(&mut r, &mut out, 100).unwrap());
+        assert_eq!(out.len(), 100);
+        assert!(read_line_capped(&mut r, &mut out, 100).unwrap());
+        assert_eq!(out, b"next\n");
     }
 
     #[test]

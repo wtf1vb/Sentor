@@ -1,10 +1,15 @@
 // Browser-only diagnostic, outside frontendDist. Load from the fixture shell.
-window.checkUsageHistory = async () => {
+// Сравниваемые деревья передаются явно:
+//   checkUsageHistory([['before', 'http://host/old/frontend/traffic/'],
+//                      ['after',  'http://host/new/frontend/traffic/']])
+// или через window.usageCheckRoots. Без аргумента берётся текущее дерево
+// frontend/traffic относительно document.baseURI — никаких путей конкретной машины.
+window.checkUsageHistory = async roots => {
   const results = [];
-  for (const [label, root] of [
-    ['before', '/sentor-rust-backup-traffic-fixes-20261213-031513/frontend/traffic/'],
-    ['after', '/sentor-rust/frontend/traffic/'],
-  ]) {
+  const withSlash = root => String(root).replace(/\/?$/, '/');
+  roots = roots || window.usageCheckRoots || [['current', withSlash(new URL('frontend/traffic/', document.baseURI).href)]];
+  for (const [label, root] of roots) {
+    root = withSlash(root);
     const [html, live, usage] = await Promise.all(['usage.html', 'live.js', 'usage.js'].map(name => fetch(root + name).then(response => response.text())));
     const frame = document.createElement('iframe');
     frame.style.cssText = 'position:absolute;left:0;top:0;width:1440px;height:900px;z-index:-1';

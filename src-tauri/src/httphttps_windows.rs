@@ -55,6 +55,15 @@ pub fn powershell(body: &str) -> Result<String, String> {
     powershell_timeout(body, Duration::from_secs(40))
 }
 
+// Полный путь: поиск powershell.exe через PATH/текущий каталог позволял бы
+// подменить бинарник (эти вызовы часто идут с повышенными правами).
+fn powershell_exe() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
 fn powershell_timeout(body: &str, timeout: Duration) -> Result<String, String> {
     let script = format!(r#"$ErrorActionPreference='Stop'
         $ProgressPreference='SilentlyContinue'
@@ -65,7 +74,7 @@ fn powershell_timeout(body: &str, timeout: Duration) -> Result<String, String> {
         }}"#);
     let encoded = base64::engine::general_purpose::STANDARD.encode(
         script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-    let mut child = Command::new("powershell.exe")
+    let mut child = Command::new(powershell_exe())
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .creation_flags(0x08000000).stdin(Stdio::null())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;

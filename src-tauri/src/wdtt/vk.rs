@@ -62,12 +62,12 @@ static VK_CREDENTIALS_LIST: RwLock<Option<Vec<VKCredentials>>> = RwLock::new(Non
 // Ленивая инициализация (Go: var vkCredentialsList = loadVKCredentials() при старте).
 fn vk_credentials_snapshot() -> Vec<VKCredentials> {
     {
-        let g = VK_CREDENTIALS_LIST.read().unwrap();
+        let g = VK_CREDENTIALS_LIST.read().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = g.as_ref() {
             return v.clone();
         }
     }
-    let mut w = VK_CREDENTIALS_LIST.write().unwrap();
+    let mut w = VK_CREDENTIALS_LIST.write().unwrap_or_else(|e| e.into_inner());
     if w.is_none() {
         *w = Some(load_vk_credentials());
     }
@@ -189,7 +189,7 @@ pub fn set_active_client_ids(ids: &str) {
         }
     }
     if !new_creds.is_empty() {
-        *VK_CREDENTIALS_LIST.write().unwrap() = Some(new_creds);
+        *VK_CREDENTIALS_LIST.write().unwrap_or_else(|e| e.into_inner()) = Some(new_creds);
     }
 }
 
@@ -218,6 +218,9 @@ pub struct TurnCredentials {
 
 pub struct StreamCredentialsCache {
     creds: Mutex<TurnCredentials>,
+    // Сериализует сетевую добычу кредов, НЕ удерживая creds: иначе остальные
+    // стримы пула (STREAMS_PER_CACHE) стояли на lock() всё время HTTP/капчи.
+    fetch_mu: Mutex<()>,
     error_count: AtomicI32,
     last_error_time: AtomicI64,
 }
@@ -249,6 +252,7 @@ impl StreamCredentialsCache {
     fn new() -> Self {
         StreamCredentialsCache {
             creds: Mutex::new(TurnCredentials::default()),
+            fetch_mu: Mutex::new(()),
             error_count: AtomicI32::new(0),
             last_error_time: AtomicI64::new(0),
         }
@@ -379,23 +383,31 @@ fn get_vk_creds_cached(
         }
     }
 
-    // медленный путь с повторной проверкой (Go Lock + double-check)
-    let mut c = cache.creds.lock().unwrap_or_else(|e| e.into_inner());
-    if c.link == link && c.expires_at.map(|t| Instant::now() < t).unwrap_or(false)
-        && !c.server_addrs.is_empty()
+    // медленный путь: сериализуем добычу отдельным fetch_mu и НЕ держим creds
+    // во время сети/капчи (HTTP до 20 с, троттлинг, решение капчи минутами) —
+    // иначе остальные стримы пула ждали бы lock() всё это время.
+    let _fetch = cache.fetch_mu.lock().unwrap_or_else(|e| e.into_inner());
     {
-        return Ok((c.username.clone(), c.password.clone(), c.server_addrs.clone()));
+        let c = cache.creds.lock().unwrap_or_else(|e| e.into_inner());
+        if c.link == link && c.expires_at.map(|t| Instant::now() < t).unwrap_or(false)
+            && !c.server_addrs.is_empty()
+        {
+            return Ok((c.username.clone(), c.password.clone(), c.server_addrs.clone()));
+        }
     }
 
     let (user, pass, addrs) = fetch_vk_creds_serialized(cancel, link, stream_id)?;
 
-    *c = TurnCredentials {
-        username: user.clone(),
-        password: pass.clone(),
-        server_addrs: addrs.clone(),
-        expires_at: Some(Instant::now() + CREDENTIAL_TTL),
-        link: link.to_string(),
-    };
+    {
+        let mut c = cache.creds.lock().unwrap_or_else(|e| e.into_inner());
+        *c = TurnCredentials {
+            username: user.clone(),
+            password: pass.clone(),
+            server_addrs: addrs.clone(),
+            expires_at: Some(Instant::now() + CREDENTIAL_TTL),
+            link: link.to_string(),
+        };
+    }
     Ok((user, pass, addrs))
 }
 
@@ -471,19 +483,16 @@ fn should_retry_vkcalls_outdated_token(err: Option<&WdttError>) -> bool {
     }
 }
 
-// vk_resp_cut — ответ VK в тексте ошибки обрезаем до 200 символов: полный
-// JSON на неожиданных ответах мог утащить токен/секрет в лог
+// vk_resp_cut — ответ VK в тексте ошибки: ТОЛЬКО имена полей. Полный JSON
+// (первые 200 символов) на неожиданных ответах утаскивал access_token /
+// session_key / secret в лог — тот же подход, что describe_vkcalls_resp.
 fn vk_resp_cut(resp: &Value) -> String {
-    match serde_json::to_string(resp) {
-        Ok(b) => {
-            let t: String = b.chars().take(200).collect();
-            if b.chars().count() > 200 {
-                format!("{}…", t)
-            } else {
-                t
-            }
-        }
-        Err(e) => format!("(unmarshallable: {})", e),
+    let desc = super::creds::describe_vkcalls_resp(resp);
+    let t: String = desc.chars().take(200).collect();
+    if desc.chars().count() > 200 {
+        format!("{}…", t)
+    } else {
+        t
     }
 }
 
@@ -827,7 +836,9 @@ fn get_token_chain(
                     query_escape(&success_token),
                     captcha_err.captcha_ts,
                     captcha_attempt,
-                    token1
+                    // token1 тоже эскейпим: остальные параметры уже экранированы,
+                    // а '&'/'=' в токене ломали form-тело
+                    query_escape(&token1)
                 );
                 attempt += 1;
                 continue;
@@ -911,10 +922,14 @@ fn get_token_chain(
         let Some(url_str) = u.as_str() else { continue };
         let clean = url_str.split('?').next().unwrap_or(url_str);
         let mut address = clean.to_string();
-        for p in ["turns:", "turn:", "stuns:", "stun:"] {
-            // stun: URL тоже встречается в urls — без среза префикса в список
-            // адресов уезжал «stun:host:port», и dial фейлился
-            if address.to_lowercase().starts_with(p) {
+        let lower = address.to_lowercase();
+        // stun: URL тоже встречается в urls, но STUN — не TURN-релей: выбранный
+        // как релей адрес даёт гарантированный отказ. Не включаем в список.
+        if lower.starts_with("stun:") || lower.starts_with("stuns:") {
+            continue;
+        }
+        for p in ["turns:", "turn:"] {
+            if lower.starts_with(p) {
                 address = address[p.len()..].to_string();
                 break;
             }

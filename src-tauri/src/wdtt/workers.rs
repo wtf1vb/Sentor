@@ -739,7 +739,10 @@ pub fn normalize_vk_join_hash(input: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let low = s.to_lowercase();
+    // to_ascii_lowercase, а НЕ to_lowercase: префиксы ASCII, и ascii-понижение
+    // не меняет байтовую длину — индексы копии валидны для оригинала.
+    // to_lowercase мог менять длину ('İ' 2→3 байта) → срез паниковал.
+    let low = s.to_ascii_lowercase();
     let s = if let Some(idx) = low.find("/call/join/") {
         &s[idx + "/call/join/".len()..]
     } else if low.starts_with("http://") || low.starts_with("https://") {

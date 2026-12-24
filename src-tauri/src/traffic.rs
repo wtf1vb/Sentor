@@ -3,6 +3,7 @@
 // отдаёт процесс, домен/IP, счётчики байт и цепочку (proxy/direct).
 // Из дельт копим: кольцевой буфер скорости по приложениям (час посекундно),
 // использование за сегодня (приложения/хосты) и историю по дням в файле.
+use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -16,7 +17,8 @@ const DAY_KEEP: usize = 14; // сколько дней хранить в фай�
 
 #[derive(Clone)]
 struct Samp {
-    t: u64, // unix-секунды
+    t: u64,    // unix-секунды
+    at: Instant, // момент записи: точная свежесть, а не целые секунды
     up: u64,
     down: u64,
 } // дельта за секунду по приложению
@@ -56,6 +58,7 @@ struct St {
     usage_hosts: HashMap<String, (u64, u64)>,
     days: HashMap<String, DayUsage>, // прошлые дни
     last_save: Instant,
+    last_merge: Option<Instant>, // прошлый опрос clash-API (для нормализации скорости)
     file: PathBuf,
 }
 
@@ -66,25 +69,22 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-// дни с эпохи → «YYYY-MM-DD» (алгоритм Хиннанта, без внешних крейтов)
+// Сутки и подписи графика — в ЛОКАЛЬНОМ часовом поясе: Windows-приложение
+// показывает пользователю местное время, а не UTC.
 fn date_str(secs: u64) -> String {
-    let days = (secs / 86400) as i64;
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02}", y, m, d)
+    chrono::Local
+        .timestamp_opt(secs as i64, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
 }
 
 fn hhmm(secs: u64) -> String {
-    let s = secs % 86400;
-    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+    chrono::Local
+        .timestamp_opt(secs as i64, 0)
+        .single()
+        .map(|d| d.format("%H:%M").to_string())
+        .unwrap_or_default()
 }
 
 fn st_cell() -> &'static Mutex<St> {
@@ -105,6 +105,7 @@ fn st_cell() -> &'static Mutex<St> {
             usage_hosts: HashMap::new(),
             days: HashMap::new(),
             last_save: Instant::now(),
+            last_merge: None,
             file,
         };
         st.load();
@@ -153,8 +154,16 @@ fn norm_app(p: &str) -> String {
     }
 }
 
-fn merge(g: &mut St, v: &serde_json::Value) {
+// Возвращает готовую к записи историю, если она изменилась (смена суток):
+// запись на диск выполняется вызывающим уже БЕЗ мьютекса.
+fn merge(g: &mut St, v: &serde_json::Value) -> Option<(PathBuf, Vec<u8>)> {
     let t = now();
+    let mut pending = None;
+    // Фактический интервал с прошлого опроса: HTTP-запрос к clash-API занимает
+    // время, поэтому «одна секунда» — только номинал. В буфер скорости кладём
+    // байты в пересчёте на секунду, а расход за день остаётся сырым.
+    let elapsed = g.last_merge.map(|i| i.elapsed().as_secs_f64()).unwrap_or(1.0).clamp(1.0, 10.0);
+    g.last_merge = Some(Instant::now());
     // смена суток: вчерашний день — в файл, счётчики сегодня — с нуля
     let today = date_str(t);
     if today != g.day {
@@ -166,7 +175,7 @@ fn merge(g: &mut St, v: &serde_json::Value) {
                 hosts: std::mem::take(&mut g.usage_hosts),
             },
         );
-        save(g);
+        pending = Some(prepare_save(g));
     }
     g.total_down = v.get("downloadTotal").and_then(|x| x.as_u64()).unwrap_or(g.total_down);
     g.total_up = v.get("uploadTotal").and_then(|x| x.as_u64()).unwrap_or(g.total_up);
@@ -273,30 +282,39 @@ fn merge(g: &mut St, v: &serde_json::Value) {
         }
     }
     g.prev.retain(|id, _| seen.contains(id));
-    // снапшот соединений и агрегат по приложениям (сортировка по отдаче)
+    // снапшот соединений и агрегат по приложениям
     let mut agg: HashMap<String, (u64, u64, usize, String)> = HashMap::new();
     for r in &rows {
         let e = agg
             .entry(r.app.clone())
-            .or_insert_with(|| (0, 0, 0, r.path.clone()));
+            .or_insert_with(|| (0, 0, 0, String::new()));
         e.0 += r.up;
         e.1 += r.down;
         e.2 += 1;
+        // путь берём у первого соединения, где он вообще есть
+        if e.3.is_empty() {
+            e.3 = r.path.clone();
+        }
     }
     let mut apps: Vec<(String, u64, u64, usize, String)> =
         agg.into_iter().map(|(k, (u, d, c, p))| (k, u, d, c, p)).collect();
-    apps.sort_by(|a, b| b.2.cmp(&a.2));
+    // По числу соединений, затем по суммарному объёму — явно и предсказуемо.
+    apps.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| (b.1 + b.2).cmp(&(a.1 + a.2))));
     g.apps = apps;
     g.conns = rows;
     // дельты → кольцевой буфер графика + использование
     for (app, (du, dd)) in dapp {
+        // для графика/скорости — байт в секунду по фактическому интервалу
+        let su = (du as f64 / elapsed) as u64;
+        let sd = (dd as f64 / elapsed) as u64;
         let dq = g.samples.entry(app.clone()).or_insert_with(VecDeque::new);
         if dq.back().map(|s| s.t) == Some(t) {
             let b = dq.back_mut().unwrap();
-            b.up += du;
-            b.down += dd;
+            b.at = Instant::now();
+            b.up += su;
+            b.down += sd;
         } else {
-            dq.push_back(Samp { t, up: du, down: dd });
+            dq.push_back(Samp { t, at: Instant::now(), up: su, down: sd });
         }
         while dq
             .front()
@@ -314,6 +332,7 @@ fn merge(g: &mut St, v: &serde_json::Value) {
         e.0 += du;
         e.1 += dd;
     }
+    pending
 }
 
 fn metadata_port(metadata: Option<&serde_json::Value>, name: &str) -> u16 {
@@ -340,7 +359,9 @@ pub fn flow_route(pid: u32, app: &str, tcp: bool, lport: u16, rport: u16, remote
     if vpn_active { "unknown".into() } else { "direct".into() }
 }
 
-fn save(g: &mut St) {
+// Подготовка истории к записи под мьютексом (только память); сама запись на
+// диск делается снаружи, чтобы не блокировать UI и сборщик.
+fn prepare_save(g: &mut St) -> (PathBuf, Vec<u8>) {
     g.last_save = Instant::now();
     let mut days = g.days.clone();
     days.insert(
@@ -356,10 +377,11 @@ fn save(g: &mut St) {
     for k in keys.into_iter().take(keep) {
         days.remove(&k);
     }
-    if let Some(dir) = g.file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(&g.file, json!({"days": days}).to_string().as_bytes()) {
+    (g.file.clone(), json!({"days": days}).to_string().into_bytes())
+}
+
+fn write_save(file: PathBuf, bytes: Vec<u8>) {
+    if let Err(e) = crate::traffic_monitor::write_atomic(&file, &bytes) {
         crate::logging::log_add("traffic", &format!("файл истории не записан: {}", e));
     }
 }
@@ -370,6 +392,14 @@ impl St {
             return;
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            // Битый JSON (например, оборванная запись): сохраняем его рядом, а
+            // не молча выбрасываем всю историю без следов.
+            let backup = self.file.with_extension(format!("unreadable-{}.json", now()));
+            let _ = std::fs::copy(&self.file, &backup);
+            crate::logging::log_add(
+                "traffic",
+                &format!("файл истории повреждён, копия сохранена: {}", backup.display()),
+            );
             return;
         };
         let Some(days) = v.get("days").and_then(|x| x.as_object()) else {
@@ -409,22 +439,29 @@ pub fn start_collector() {
             continue;
         }
         let snap = fetch();
+        let mut pending = None;
         if let Ok(mut g) = st.try_lock() {
             match snap {
                 Some(v) => {
-                    merge(&mut g, &v);
+                    pending = merge(&mut g, &v);
                     g.running = true;
                     if g.last_save.elapsed() >= SAVE_EVERY {
-                        save(&mut g);
+                        pending = Some(prepare_save(&mut g));
                     }
                 }
                 None => g.running = false,
             }
         }
+        // Запись на диск — вне мьютекса: медленный диск не блокирует UI.
+        if let Some((file, bytes)) = pending {
+            write_save(file, bytes);
+        }
     }
 }
 
 // ---------- DTO для команд ----------
+/// Живое соединение sing-box. `up`/`down` и `TrafficApp`-поля — накопленные
+/// БАЙТЫ по соединению (не скорость).
 #[derive(Serialize)]
 pub struct TrafficConn {
     pub id: String,
@@ -432,8 +469,8 @@ pub struct TrafficConn {
     pub host: String,
     pub addr: String,
     pub path: String,
-    pub up: u64,
-    pub down: u64,
+    pub up: u64,   // байты, отдано
+    pub down: u64, // байты, принято
     pub chain: String,
     pub pid: u32,
     pub lport: u16,
@@ -441,58 +478,92 @@ pub struct TrafficConn {
     pub tcp: bool,
 }
 
+/// Агрегат по приложению. `up`/`down` — накопленные БАЙТЫ по всем его связям.
 #[derive(Serialize)]
 pub struct TrafficApp {
     pub name: String,
-    pub up: u64,
-    pub down: u64,
+    pub up: u64,   // байты
+    pub down: u64, // байты
     pub conns: usize,
     pub path: String,
 }
 
+/// Сводка вкладки «Трафик». Единицы РАЗНЫЕ у полей:
+/// `down_rate`/`up_rate` — Мбит/с, `total_down`/`total_up` — БАЙТЫ.
 #[derive(Serialize)]
 pub struct TrafficStateInfo {
     pub available: bool,
     pub down_rate: f64, // Мбит/с сейчас
-    pub up_rate: f64,
-    pub total_down: u64,
-    pub total_up: u64,
+    pub up_rate: f64,   // Мбит/с сейчас
+    pub total_down: u64, // байты с запуска ядра
+    pub total_up: u64,   // байты с запуска ядра
     pub conns: Vec<TrafficConn>,
     pub apps: Vec<TrafficApp>,
 }
 
-pub fn state_info() -> TrafficStateInfo {
-    let t = now();
-    let g = st_cell().lock().unwrap_or_else(|e| e.into_inner());
-    if !g.running {
-        return TrafficStateInfo {
-            available: false,
-            down_rate: 0.0,
-            up_rate: 0.0,
-            total_down: 0,
-            total_up: 0,
-            conns: Vec::new(),
-            apps: Vec::new(),
-        };
-    }
-    let (mut du, mut dd) = (0u64, 0u64);
-    for dq in g.samples.values() {
+// Скорость по свежим сэмплам: знаменатель каждого приложения — реально
+// покрытый сэмплами интервал (newest - oldest + 1), а не «сейчас - самый
+// старый». Между слияниями (раз в секунду) в окне 2 с обычно ровно один свежий
+// сэмпл: деление на 2 занижало скорость вдвое половину времени.
+fn rates(samples: &HashMap<String, VecDeque<Samp>>) -> (f64, f64) {
+    let fresh = Duration::from_secs(2);
+    let (mut down, mut up) = (0.0f64, 0.0f64);
+    for dq in samples.values() {
+        let (mut a_up, mut a_down) = (0u64, 0u64);
+        let (mut oldest, mut newest) = (None::<u64>, 0u64);
         for s in dq.iter().rev() {
-            if t.saturating_sub(s.t) >= 2 {
+            // Свежесть по фактическому времени: сэмпл возрастом 1.9 с не
+            // должен оставаться «свежим» ещё целую секунду из-за целых t.
+            if s.at.elapsed() >= fresh {
                 break;
             }
-            du += s.up;
-            dd += s.down;
+            a_up += s.up;
+            a_down += s.down;
+            oldest = Some(oldest.map_or(s.t, |o| o.min(s.t)));
+            newest = newest.max(s.t);
+        }
+        if let Some(o) = oldest {
+            let span = (newest.saturating_sub(o) + 1).clamp(1, 2) as f64;
+            down += a_down as f64 / span;
+            up += a_up as f64 / span;
         }
     }
+    (down * 8.0 / 1e6, up * 8.0 / 1e6)
+}
+
+pub fn state_info() -> TrafficStateInfo {
+    // Короткий снимок под локом: скорости и копии списков. DTO собираем уже
+    // без блокировки фонового сборщика.
+    let (down_rate, up_rate, total_down, total_up, conns, apps) = {
+        let g = st_cell().lock().unwrap_or_else(|e| e.into_inner());
+        if !g.running {
+            return TrafficStateInfo {
+                available: false,
+                down_rate: 0.0,
+                up_rate: 0.0,
+                total_down: 0,
+                total_up: 0,
+                conns: Vec::new(),
+                apps: Vec::new(),
+            };
+        }
+        let (down_rate, up_rate) = rates(&g.samples);
+        (
+            down_rate,
+            up_rate,
+            g.total_down,
+            g.total_up,
+            g.conns.clone(),
+            g.apps.clone(),
+        )
+    };
     TrafficStateInfo {
         available: true,
-        down_rate: dd as f64 * 8.0 / 2.0 / 1e6,
-        up_rate: du as f64 * 8.0 / 2.0 / 1e6,
-        total_down: g.total_down,
-        total_up: g.total_up,
-        conns: g
-            .conns
+        down_rate,
+        up_rate,
+        total_down,
+        total_up,
+        conns: conns
             .iter()
             .map(|r| TrafficConn {
                 id: r.id.clone(),
@@ -509,8 +580,7 @@ pub fn state_info() -> TrafficStateInfo {
                 tcp: r.tcp,
             })
             .collect(),
-        apps: g
-            .apps
+        apps: apps
             .iter()
             .map(|(n, u, d, c, p)| TrafficApp {
                 name: n.clone(),
@@ -525,7 +595,7 @@ pub fn state_info() -> TrafficStateInfo {
 
 #[derive(Serialize)]
 pub struct TrafficPoint {
-    pub t: String, // «ЧЧ:ММ» конца ведра
+    pub t: String, // «ЧЧ:ММ» ведра в ЛОКАЛЬНОМ времени
     pub apps: HashMap<String, f64>, // Мбит/с по приложениям
 }
 
@@ -538,16 +608,24 @@ pub fn chart(range: &str) -> Vec<TrafficPoint> {
     };
     let npts = (span / bucket) as usize;
     let t = now();
+    // Вёдра привязаны к календарным границам (t / bucket), а не к «сейчас»:
+    // только тогда последнее ведро действительно неполное и его нужно
+    // нормировать на прошедшую часть.
+    let now_bucket = t / bucket;
     let mut acc: HashMap<String, Vec<u64>> = HashMap::new();
     {
-        let g = st_cell().lock().unwrap_or_else(|e| e.into_inner());
-        for (app, dq) in &g.samples {
+        // короткий снимок: агрегация по ведрам идёт уже без лока сборщика
+        let samples = {
+            let g = st_cell().lock().unwrap_or_else(|e| e.into_inner());
+            g.samples.clone()
+        };
+        for (app, dq) in &samples {
             for s in dq.iter() {
-                let age = t.saturating_sub(s.t);
-                if age >= span {
+                let b = s.t / bucket;
+                if b > now_bucket || now_bucket - b >= npts as u64 {
                     continue;
                 }
-                let idx = npts - 1 - (age / bucket) as usize;
+                let idx = (npts as u64 - 1 - (now_bucket - b)) as usize;
                 let v = acc
                     .entry(app.clone())
                     .or_insert_with(|| vec![0u64; npts]);
@@ -559,41 +637,48 @@ pub fn chart(range: &str) -> Vec<TrafficPoint> {
     let mut out = Vec::with_capacity(npts);
     for i in 0..npts {
         let mut apps = HashMap::new();
+        let start = now_bucket.saturating_sub(npts as u64 - 1 - i as u64) * bucket;
+        // последнее ведро ещё не заполнилось: делим на прошедшую часть
+        let width = if i + 1 == npts { (t % bucket + 1).max(1) } else { bucket };
         for n in &names {
             let bytes = acc.get(n).unwrap()[i];
             if bytes > 0 {
-                apps.insert(n.clone(), bytes as f64 * 8.0 / bucket as f64 / 1e6);
+                apps.insert(n.clone(), bytes as f64 * 8.0 / width as f64 / 1e6);
             }
         }
         out.push(TrafficPoint {
-            t: hhmm(t.saturating_sub((npts as u64 - 1 - i as u64) * bucket)),
+            t: hhmm((start + bucket - 1).min(t)),
             apps,
         });
     }
     out
 }
 
+/// Расход за день. `apps`/`hosts`/`week_apps` — пары (отдано, принято) в
+/// БАЙТАХ; `week` — ГБ (f64) за последние 7 дней.
 #[derive(Serialize)]
 pub struct TrafficUsageInfo {
     pub day: String,
-    pub apps: HashMap<String, (u64, u64)>,
-    pub hosts: HashMap<String, (u64, u64)>,
-    pub week: f64, // GB за последние 7 дней
+    pub apps: HashMap<String, (u64, u64)>,  // (up, down) байты
+    pub hosts: HashMap<String, (u64, u64)>, // (up, down) байты
+    pub week: f64,                         // ГБ за последние 7 дней
     pub week_apps: HashMap<String, (u64, u64)>,
 }
 
 pub fn usage_info() -> TrafficUsageInfo {
     let t = now();
-    let g = st_cell().lock().unwrap_or_else(|e| e.into_inner());
-    let mut week_bytes = g
-        .usage_apps
-        .values()
-        .map(|(u, d)| u + d)
-        .sum::<u64>();
-    let mut week_apps: HashMap<String, (u64, u64)> = g.usage_apps.clone();
+    // Короткий снимок под локом: копии карт, а расчёт недели — уже без него.
+    let (day, usage_apps, usage_hosts, days) = {
+        let g = st_cell().lock().unwrap_or_else(|e| e.into_inner());
+        (g.day.clone(), g.usage_apps.clone(), g.usage_hosts.clone(), g.days.clone())
+    };
+    let mut week_bytes = usage_apps.values().map(|(u, d)| u + d).sum::<u64>();
+    let mut week_apps: HashMap<String, (u64, u64)> = usage_apps.clone();
     for i in 1..7 {
-        let k = date_str(t - i as u64 * 86400);
-        if let Some(d) = g.days.get(&k) {
+        // Календарные дни, а не t - 86400: переход на летнее время делает
+        // сутки короче/длиннее и один день выпадал из недельной суммы.
+        let k = crate::traffic_monitor::local_date_days_ago(t, i as u64);
+        if let Some(d) = days.get(&k) {
             week_bytes += d.apps.values().map(|(u, dn)| u + dn).sum::<u64>();
             for (n, (u, dn)) in &d.apps {
                 let e = week_apps.entry(n.clone()).or_insert((0, 0));
@@ -603,9 +688,9 @@ pub fn usage_info() -> TrafficUsageInfo {
         }
     }
     TrafficUsageInfo {
-        day: g.day.clone(),
-        apps: g.usage_apps.clone(),
-        hosts: g.usage_hosts.clone(),
+        day,
+        apps: usage_apps,
+        hosts: usage_hosts,
         week: week_bytes as f64 / 1e9,
         week_apps,
     }
@@ -620,55 +705,206 @@ fn icons_dir() -> PathBuf {
     d
 }
 
+const ICONS_MAX: usize = 512; // сколько иконок держим в памяти и на диске
+const ICON_FILE_MAX: u64 = 512 * 1024; // PNG больше этого не читаем и не кэшируем
+const ICON_FAIL_TTL: Duration = Duration::from_secs(600); // не повторять неудачу сразу
+const ICON_PRUNE_EVERY: Duration = Duration::from_secs(300);
+
+fn small_icon(b: Vec<u8>) -> Option<Vec<u8>> {
+    (!b.is_empty() && b.len() as u64 <= ICON_FILE_MAX).then_some(b)
+}
+
+// Дешёвые проверки строки до обращения к файловой системе.
+fn plausible_exe(key: &str) -> bool {
+    !key.is_empty()
+        && key.to_lowercase().ends_with(".exe")
+        && !key.starts_with("\\\\")
+        && !key.starts_with("//")
+        && std::path::Path::new(key).is_absolute()
+}
+
+// Ограничение каталога иконок на диске: ICONS_MAX обещает лимит и в памяти,
+// и на диске, иначе каталог растёт безгранично.
+fn prune_icons(dir: &std::path::Path, max: usize) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < ICON_PRUNE_EVERY) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    prune_icons_now(dir, max);
+}
+
+fn prune_icons_now(dir: &std::path::Path, max: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let meta = e.metadata().ok()?;
+            meta.is_file().then(|| (meta.modified().unwrap_or(UNIX_EPOCH), e.path()))
+        })
+        .collect();
+    if files.len() <= max {
+        return;
+    }
+    files.sort_by_key(|(m, _)| *m);
+    let remove = files.len() - max;
+    for (_, path) in files.into_iter().take(remove) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub fn icons_for(paths: Vec<String>) -> HashMap<String, Vec<u8>> {
     static CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+    // single-flight: два одновременных запроса не запускают PowerShell на один
+    // и тот же путь дважды.
+    static INFLIGHT: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    // Негативный кэш: если иконку извлечь не удалось, не запускаем PowerShell
+    // заново при каждом обновлении UI.
+    static FAILED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let inflight = INFLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let failed = FAILED.get_or_init(|| Mutex::new(HashMap::new()));
     let mut out: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut fresh: Vec<String> = Vec::new();
+    let mut candidates: Vec<String> = Vec::new();
+    // Под мьютексом кэша — только память, без обращений к файловой системе.
     {
         let g = cache.lock().unwrap_or_else(|e| e.into_inner());
-        for p in &paths {
+        for p in paths.iter().take(ICONS_MAX) {
             let key = p.trim().to_string();
-            if key.is_empty() || !key.to_lowercase().ends_with(".exe") {
+            if !plausible_exe(&key) {
                 continue;
             }
             match g.get(&key) {
                 Some(v) if !v.is_empty() => { out.insert(key, v.clone()); }
-                _ if !fresh.contains(&key) => fresh.push(key),
-                _ => {}
+                _ => candidates.push(key),
+            }
+        }
+    }
+    // Негативный кэш и существование файла проверяем без удержания мьютексов:
+    // is_file() на подключённом сетевом диске не должен подвешивать все вызовы.
+    let not_failed: Vec<String> = {
+        let f = failed.lock().unwrap_or_else(|e| e.into_inner());
+        let t = Instant::now();
+        candidates
+            .into_iter()
+            .filter(|k| f.get(k).map(|at| t.saturating_duration_since(*at) >= ICON_FAIL_TTL).unwrap_or(true))
+            .collect()
+    };
+    let existing: Vec<String> = not_failed
+        .into_iter()
+        .filter(|k| std::path::Path::new(k).is_file())
+        .collect();
+    let mut fresh: Vec<String> = Vec::new();
+    {
+        let mut busy = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        for key in existing {
+            if busy.insert(key.clone()) {
+                fresh.push(key);
             }
         }
     }
     let dir = icons_dir();
+    let mut written = false;
     for p in fresh {
         use std::hash::{Hash, Hasher};
         let mut hh = std::collections::hash_map::DefaultHasher::new();
         p.hash(&mut hh);
         let file = dir.join(format!("{:016x}.png", hh.finish()));
-        let mut bytes: Option<Vec<u8>> = match std::fs::read(&file) {
-            Ok(b) if !b.is_empty() => Some(b),
+        let mut bytes: Option<Vec<u8>> = match std::fs::metadata(&file) {
+            Ok(meta) if meta.len() > 0 && meta.len() <= ICON_FILE_MAX => std::fs::read(&file).ok().and_then(small_icon),
             _ => {
                 let ps = format!(
                     "Add-Type -AssemblyName System.Drawing; $i=[System.Drawing.Icon]::ExtractAssociatedIcon('{}'); if($i){{ $b=$i.ToBitmap(); try{{ $b.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png) }}finally{{ $b.Dispose(); $i.Dispose() }} }}",
                     p.replace('\'', "''"),
                     file.to_string_lossy().replace('\'', "''")
                 );
+                // run_hidden сам ограничивает запуск таймаутом (30 с).
                 let ok = crate::tools::run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps]).is_ok();
                 if ok {
-                    std::fs::read(&file).ok().filter(|b| !b.is_empty())
+                    std::fs::read(&file).ok().and_then(small_icon)
                 } else {
                     None
                 }
             }
         };
+        inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
         let stored = bytes.take().unwrap_or_default();
         if !stored.is_empty() {
+            failed.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
             out.insert(p.clone(), stored.clone());
-            cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(p, stored);
+            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if c.len() >= ICONS_MAX {
+                if let Some(k) = c.keys().next().cloned() {
+                    c.remove(&k);
+                }
+            }
+            c.insert(p, stored);
+            written = true;
+        } else {
+            let mut f = failed.lock().unwrap_or_else(|e| e.into_inner());
+            if f.len() >= ICONS_MAX * 8 {
+                f.clear();
+            }
+            f.insert(p, Instant::now());
         }
     }
+    if written {
+        prune_icons(&dir, ICONS_MAX);
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samp(t: u64, at: Instant, up: u64, down: u64) -> Samp {
+        Samp { t, at, up, down }
+    }
+
+    #[test]
+    fn rate_denominator_is_the_covered_interval() {
+        let mut samples: HashMap<String, VecDeque<Samp>> = HashMap::new();
+        // Один свежий секундный сэмпл: деление на «сейчас - t + 1» занижало вдвое.
+        samples.insert("a".into(), VecDeque::from(vec![samp(100, Instant::now(), 0, 1_000_000)]));
+        let (down, up) = rates(&samples);
+        assert!((down - 8.0).abs() < 1e-6, "1 МБ/с = 8 Мбит/с, получено {down}");
+        assert_eq!(up, 0.0);
+        // Два последовательных сэмпла: среднее по покрытым двум секундам.
+        samples.get_mut("a").unwrap().push_back(samp(101, Instant::now(), 0, 1_000_000));
+        assert!((rates(&samples).0 - 8.0).abs() < 1e-6);
+        // Устаревший сэмпл не должен попадать в сумму.
+        let old = samp(50, Instant::now() - Duration::from_secs(5), 0, 999_999_999);
+        samples.get_mut("a").unwrap().push_front(old);
+        assert!((rates(&samples).0 - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn icon_path_checks_reject_unc_and_non_exe() {
+        assert!(plausible_exe(r"C:\Windows\explorer.exe"));
+        assert!(plausible_exe(r"D:\apps\APP.EXE"));
+        assert!(!plausible_exe(r"\\server\share\a.exe"));
+        assert!(!plausible_exe("//server/share/a.exe"));
+        assert!(!plausible_exe("relative.exe"));
+        assert!(!plausible_exe(r"C:\Windows\notepad.dll"));
+        assert!(!plausible_exe(""));
+    }
+
+    #[test]
+    fn icon_dir_is_capped_on_disk() {
+        let dir = std::env::temp_dir().join(format!("sentor-icons-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..6 {
+            std::fs::write(dir.join(format!("{i}.png")), b"x").unwrap();
+        }
+        prune_icons_now(&dir, 3);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

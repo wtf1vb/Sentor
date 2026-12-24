@@ -244,6 +244,9 @@ pub fn get_captcha_mode() -> String {
 }
 
 // getVKAuthMode — пакетный доступ из vk.rs (Go getVKAuthMode).
+// Режим "legacy" в Rust-порт из конфига не проброшен (нет поля в
+// PwdttCoreConfig), поэтому ветка legacy в vk.rs недостижима. Это осознанное
+// решение, а не ошибка: normalize_vk_auth_mode оставлен для Go-паритета.
 pub fn get_vk_auth_mode() -> String {
     "vkcalls".into()
 }
@@ -619,6 +622,15 @@ impl WdttCore {
     pub fn stop(&self) {
         if self.stop_once.set(()).is_ok() {
             self.cancel.store(true, Ordering::SeqCst);
+            // ACTIVE_CORE иначе держал Arc<WdttCore> (и хендлы потоков) до
+            // конца процесса. Чистим, только если там именно МЫ: новая сессия
+            // могла уже стартовать.
+            {
+                let mut g = ACTIVE_CORE.lock().unwrap_or_else(|e| e.into_inner());
+                if g.as_ref().map(|c| Arc::ptr_eq(&c.cancel, &self.cancel)).unwrap_or(false) {
+                    *g = None;
+                }
+            }
             // баны TURN-адресов не должны переживать сессию: WRAP_TIMEOUT
             // прошлой сессии иначе душил новую 5 минут
             super::blacklist::global_blacklist_clear();

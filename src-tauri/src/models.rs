@@ -160,6 +160,13 @@ pub struct VpnSettings {
     pub spoof_os: String,
     pub spoof_hwid: String,
     pub spoof_ua: String,
+    // Дополнительные части отпечатка Happ. Пустая строка — «авто»:
+    // версия ОС, модель, локаль и язык подставляются в subfetch.rs.
+    #[serde(default)]
+    pub spoof_os_version: String,
+    pub spoof_model: String,
+    pub spoof_locale: String,
+    pub spoof_language: String,
     pub test_threads: i32,
     pub test_timeout: i32,
     pub ping_method: String, // http | tcp | icmp
@@ -179,6 +186,11 @@ pub struct VpnSettings {
     pub ads_block: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_presets: Option<HashMap<String, bool>>,
+    // Способ получения доступа WDTT: "teams" — TURN-креды через VK Teams
+    // (хеши звонков не нужны); отсутствие поля/другое значение — прежний
+    // путь по хешам звонков VK.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wdtt_auth_mode: Option<String>,
 }
 
 impl Default for VpnSettings {
@@ -194,6 +206,10 @@ impl Default for VpnSettings {
             spoof_os: String::new(),
             spoof_hwid: String::new(),
             spoof_ua: String::new(),
+            spoof_os_version: String::new(),
+            spoof_model: String::new(),
+            spoof_locale: String::new(),
+            spoof_language: String::new(),
             test_threads: 0,
             test_timeout: 0,
             ping_method: String::new(),
@@ -205,6 +221,7 @@ impl Default for VpnSettings {
             route_block_custom: None,
             ads_block: None,
             route_presets: None,
+            wdtt_auth_mode: None,
         }
     }
 }
@@ -240,6 +257,13 @@ impl VpnSettings {
             self.sub_no_dupes = Some(true);
         }
         self
+    }
+
+    // wdtt_teams — true, если WDTT получает доступ через VK Teams:
+    // хеши звонков и вход в VK-аккаунт тогда не нужны. Это режим по умолчанию:
+    // выключает его только явный выбор «Ссылки VK».
+    pub fn wdtt_teams(&self) -> bool {
+        self.wdtt_auth_mode.as_deref() != Some("links")
     }
 }
 

@@ -138,7 +138,10 @@ impl Dispatcher {
             *self.client_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
             self.stats.total_bytes_up.fetch_add(n as i64, Ordering::Relaxed);
 
-            let ws = self.workers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // Замок держим на время выбора слота и НЕблокирующего try_send:
+            // раньше весь список воркеров клонировался на каждый пакет
+            // (лишние аллокации в горячем пути). try_send не блокирует.
+            let ws = self.workers.lock().unwrap_or_else(|e| e.into_inner());
             if ws.is_empty() {
                 continue;
             }

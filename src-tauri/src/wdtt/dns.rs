@@ -7,7 +7,7 @@
 // std::net::UdpSocket/TcpStream — логика и таймауты один в один из Go.
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::logging::log_add;
@@ -22,8 +22,19 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 // Go: udp53Alive — дедлайн 1500 мс
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-// udp_ok — результат пробы UDP:53 при старте (Go: udpOK захвачен замыканием Dial).
+// udp_ok — результат пробы UDP:53 (Go: udpOK захвачен замыканием Dial).
+// Кэш живёт UDP_OK_TTL_SECS: после смены сети (Wi-Fi → мобильный, VPN)
+// прежний ответ уже неверен, поэтому по истечении срока проба повторяется.
 static UDP_OK: AtomicBool = AtomicBool::new(false);
+static UDP_OK_AT: AtomicU64 = AtomicU64::new(0);
+const UDP_OK_TTL_SECS: u64 = 30;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 // random_query_id — случайный ID транзакции DNS (Go-резолвер генерировал
 // случайные id). Последовательные id упрощали off-path подмену ответов,
@@ -45,20 +56,37 @@ fn random_query_id() -> u16 {
 // резолвера. Пробуем НАСТОЯЩИЙ DNS-запрос по UDP: если ответа нет —
 // UDP-запросы падают сразу с внятной ошибкой, не съедая таймауты.
 pub fn setup_global_resolver() {
-    let mut udp_ok = false;
+    probe_udp();
+}
+
+// Живой ли UDP:53 сейчас: результат старше UDP_OK_TTL_SECS перепроверяется,
+// иначе смена сети навсегда оставляла бы решение, принятое на старой.
+fn udp_ok() -> bool {
+    let at = UDP_OK_AT.load(Ordering::SeqCst);
+    if at != 0 && now_secs().saturating_sub(at) < UDP_OK_TTL_SECS {
+        return UDP_OK.load(Ordering::SeqCst);
+    }
+    probe_udp()
+}
+
+fn probe_udp() -> bool {
+    let mut ok = false;
     for dns in YANDEX_DNS_SERVERS {
         if udp53_alive(dns) {
-            udp_ok = true;
+            ok = true;
             break;
         }
     }
-    if !udp_ok {
+    if !ok {
         log_add(
             "wdtt",
             "[DNS] UDP:53 не отвечает (тихая блокировка?) — UDP-запросы будут падать сразу; проверь сеть/канал DNS",
         );
     }
-    UDP_OK.store(udp_ok, Ordering::SeqCst);
+    UDP_OK.store(ok, Ordering::SeqCst);
+    // 0 зарезервирован под «пробы ещё не было»
+    UDP_OK_AT.store(now_secs().max(1), Ordering::SeqCst);
+    ok
 }
 
 // udp53_alive — живой ли DNS-сервер по UDP: реальный минимальный запрос
@@ -135,11 +163,13 @@ pub fn lookup_host(host: &str) -> Result<Vec<IpAddr>, String> {
         return Err(format!("lookup {}: invalid domain name", host));
     }
     if !name.is_ascii() {
+        // IDN здесь не конвертируется в punycode: крейта idna в зависимостях
+        // нет. Не-ASCII имя остаётся системному резолверу в resolve_host.
         return Err(format!("lookup {}: invalid domain name", name));
     }
 
-    // Как в Go LookupHost: достаточно одного семейства; ошибка — если не
-    // получилось ни по A, ни по AAAA.
+    // Как в Go LookupHost: запрашиваем ОБА семейства (раньше AAAA шёл только
+    // при пустом A, и IPv6-адреса терялись). Ошибка — только если нет ни одного.
     let mut ips = Vec::new();
     let mut last_err = String::new();
 
@@ -148,11 +178,13 @@ pub fn lookup_host(host: &str) -> Result<Vec<IpAddr>, String> {
         Ok(mut v) => ips.append(&mut v),
         Err(e) => last_err = e,
     }
-    if ips.is_empty() {
-        match resolve_family(name, 28) {
-            // тип AAAA
-            Ok(mut v) => ips.append(&mut v),
-            Err(e) => last_err = e,
+    match resolve_family(name, 28) {
+        // тип AAAA
+        Ok(mut v) => ips.append(&mut v),
+        Err(e) => {
+            if last_err.is_empty() {
+                last_err = e;
+            }
         }
     }
 
@@ -184,7 +216,14 @@ pub fn resolve_host(spec: &str) -> Vec<SocketAddr> {
     }
     let (host, port) = match spec.rsplit_once(':') {
         Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            (h.trim_matches(|c| c == '[' || c == ']'), p.parse::<u16>().unwrap_or(0))
+            // Строгий u16: host:70000 раньше молча превращался в порт 0
+            match p.parse::<u16>() {
+                Ok(port) if port > 0 => (h.trim_matches(|c| c == '[' || c == ']'), port),
+                _ => {
+                    log_add("wdtt", &format!("[DNS] неверный порт в {}: резолв отменён", spec));
+                    return Vec::new();
+                }
+            }
         }
         _ => (spec.trim_matches(|c| c == '[' || c == ']'), 0),
     };
@@ -218,7 +257,7 @@ pub fn resolve_host(spec: &str) -> Vec<SocketAddr> {
 fn resolve_family(name: &str, qtype: u16) -> Result<Vec<IpAddr>, String> {
     let mut last_err = String::new();
 
-    if UDP_OK.load(Ordering::SeqCst) {
+    if udp_ok() {
         for server in YANDEX_DNS_SERVERS {
             let id = random_query_id();
             let query = build_query(id, name, qtype)?;
@@ -284,8 +323,9 @@ fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
         m.push(b.len() as u8);
         m.extend_from_slice(b);
     }
-    // полное имя в проводном формате (с завершающим нулём) — до 255 байт
-    if m.len() - 12 > 255 {
+    // полное имя в проводном формате (с завершающим нулём) — до 255 байт:
+    // +1 здесь сам завершающий ноль, который добавляется ниже
+    if m.len() - 12 + 1 > 255 {
         return Err(format!("lookup {}: имя длиннее 255 байт", name));
     }
     m.push(0);
@@ -354,6 +394,51 @@ fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
     }
 }
 
+// Равенство закодированного имени без учёта регистра ASCII: DNS-имена
+// регистрозависимы только в тексте, сервер вправе вернуть EXAMPLE.COM
+fn name_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+// read_name — прочитать имя (с compression pointer) в нижнем регистре и
+// вернуть позицию после него: нужно, чтобы сверять владельца записи с вопросом
+fn read_name(msg: &[u8], mut off: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<&[u8]> = Vec::new();
+    let mut next = off;
+    let mut jumped = false;
+    for _ in 0..128 {
+        let len = *msg.get(off)? as usize;
+        if len & 0xC0 == 0xC0 {
+            let ptr = ((len & 0x3F) << 8) | *msg.get(off + 1)? as usize;
+            if !jumped {
+                next = off + 2;
+            }
+            jumped = true;
+            off = ptr;
+            continue;
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        off += 1;
+        if len == 0 {
+            if !jumped {
+                next = off;
+            }
+            let name = labels
+                .iter()
+                .map(|l| String::from_utf8_lossy(l).to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(".");
+            return Some((name, next));
+        }
+        let end = off.checked_add(len)?;
+        labels.push(msg.get(off..end)?);
+        off = end;
+    }
+    None
+}
+
 // parse_response — разбор DNS-ответа: A (1) и AAAA (28) из секции ответов.
 // Ошибки в стиле Go: NXDOMAIN → "lookup <name>: no such host".
 // Ответ валиден только при совпадении ID транзакции, флаге QR и вопроса
@@ -390,7 +475,7 @@ fn parse_response(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Vec<IpA
     q.push(0);
     let q_end = 12 + q.len() + 4;
     if msg.len() < q_end
-        || msg[12..12 + q.len()] != q[..]
+        || !name_eq_ignore_ascii_case(&msg[12..12 + q.len()], &q)
         || msg[12 + q.len()..12 + q.len() + 2] != qtype.to_be_bytes()
         || msg[12 + q.len() + 2..q_end] != [0, 1]
     {
@@ -406,10 +491,13 @@ fn parse_response(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Vec<IpA
         off += 4; // тип + класс
     }
 
+    // Владелец записи обязан совпадать с вопросом (или быть целью CNAME из
+    // этого же ответа): иначе чужая запись выдавалась за адрес запрошенного имени
+    let mut allowed: Vec<String> = vec![name.trim_end_matches('.').to_ascii_lowercase()];
     let mut out: Vec<IpAddr> = Vec::new();
     for _ in 0..an_count {
-        off = skip_name(msg, off)
-            .ok_or_else(|| format!("lookup {}: битый DNS-ответ", name))?;
+        let Some((owner, after)) = read_name(msg, off) else { break };
+        off = after;
         if off + 10 > msg.len() {
             break;
         }
@@ -419,8 +507,17 @@ fn parse_response(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Vec<IpA
         if rdata + rdlen > msg.len() {
             break;
         }
+        let owner_ok = allowed.iter().any(|allowed| allowed == &owner);
         match rtype {
-            1 if rdlen == 4 => {
+            5 if owner_ok => {
+                // CNAME: конечное имя тоже вправе владеть A/AAAA
+                if let Some((target, _)) = read_name(msg, rdata) {
+                    if !allowed.contains(&target) {
+                        allowed.push(target);
+                    }
+                }
+            }
+            1 if rdlen == 4 && owner_ok => {
                 let ip = IpAddr::V4(Ipv4Addr::new(
                     msg[rdata],
                     msg[rdata + 1],
@@ -431,7 +528,7 @@ fn parse_response(msg: &[u8], id: u16, name: &str, qtype: u16) -> Result<Vec<IpA
                     out.push(ip);
                 }
             }
-            28 if rdlen == 16 => {
+            28 if rdlen == 16 && owner_ok => {
                 let ip = IpAddr::V6(Ipv6Addr::new(
                     u16::from_be_bytes([msg[rdata], msg[rdata + 1]]),
                     u16::from_be_bytes([msg[rdata + 2], msg[rdata + 3]]),
@@ -534,5 +631,41 @@ mod tests {
         let msg = [3, b'w', b'w', b'w', 0, 0, 0xC0, 0x00];
         assert_eq!(skip_name(&msg, 0), Some(5));
         assert_eq!(skip_name(&msg, 6), Some(8));
+        assert_eq!(read_name(&msg, 6), Some(("www".into(), 8)));
+    }
+
+    #[test]
+    fn question_name_is_compared_without_case() {
+        // Сервер вправе вернуть имя в верхнем регистре: это не подмена
+        let mut m = vec![];
+        m.extend_from_slice(&[0x53, 0x4e, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        m.extend_from_slice(&[7, b'E', b'X', b'A', b'M', b'P', b'L', b'E', 3, b'C', b'O', b'M', 0, 0, 1, 0, 1]);
+        m.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        assert_eq!(parse_response(&m, 0x534e, "example.com", 1).unwrap(), vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+    }
+
+    #[test]
+    fn answers_of_a_foreign_owner_are_ignored() {
+        let mut m = vec![];
+        m.extend_from_slice(&[0x53, 0x4e, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        m.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
+        // ответ с чужим владельцем (evil.com) вместо example.com
+        m.extend_from_slice(&[4, b'e', b'v', b'i', b'l', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 6, 6, 6, 6]);
+        assert!(parse_response(&m, 0x534e, "example.com", 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn out_of_range_port_is_an_error_not_port_zero() {
+        assert!(resolve_host("example.com:70000").is_empty());
+        assert!(resolve_host("example.com:0").is_empty(), "порт 0 тоже невалиден");
+    }
+
+    #[test]
+    fn wire_name_limit_counts_the_terminating_zero() {
+        // 63+63+63+61: 254 байта меток + завершающий ноль = 255 — предел
+        let max = format!("{}.{}.{}.{}", "a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(61));
+        assert!(build_query(1, &max, 1).is_ok());
+        let over = format!("{}.{}.{}.{}", "a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(62));
+        assert!(build_query(1, &over, 1).is_err());
     }
 }

@@ -683,10 +683,13 @@ impl CaptchaSession {
         if status != StatusCode::OK {
             return Err(CaptchaError::Msg(format!("captcha api http {}", status.as_u16())));
         }
-        // 200 тоже ограничиваем: аномальный ответ без лимита мог выделить гигабайты
-        let bytes = resp.bytes().map_err(|e| CaptchaError::Msg(e.to_string()))?;
-        let cap = bytes.len().min(1 << 20);
-        Ok(bytes[..cap].to_vec())
+        // Читаем не больше 1 МБ ДО буферизации: resp.bytes() качал тело целиком,
+        // и только потом обрезал — аномальный сервер раздувал память.
+        let mut out = Vec::new();
+        let mut limited = std::io::Read::take(resp, 1 << 20);
+        std::io::Read::read_to_end(&mut limited, &mut out)
+            .map_err(|e| CaptchaError::Msg(e.to_string()))?;
+        Ok(out)
     }
 }
 

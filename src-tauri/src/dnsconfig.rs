@@ -3,15 +3,26 @@
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Mutex;
+
+// Файл конфига, который существует, но не разобран. Запись поверх него
+// запрещена: иначе следующее сохранение молча затрёт профили и правила.
+static UNPARSED: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 pub const CATEGORY_COUNT: usize = 6;
 // «Пользовательские списки»: без включённой категории правила не применяются
 pub const RULES_CATEGORY: usize = 5;
 pub const CUSTOM_SERVER: u8 = 7;
+// Именованные свои серверы: id начинаются с 8, всего не больше 16
+pub const CUSTOM_BASE: u8 = 8;
+pub const CUSTOM_MAX: usize = 16;
 
 pub const RULE_ALLOW: u8 = 0;
 pub const RULE_BLOCK: u8 = 1;
 pub const RULE_TEMP: u8 = 2;
+// Временное разрешение правила в dns.json: 10 минут, переживает перезапуск.
+// Не путать с «Разрешить один раз» (dnsblock::PASS_MS): там 2 минуты в памяти
+// резолвера и ничего не пишется на диск.
 pub const TEMP_RULE_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -71,10 +82,15 @@ impl Protocol {
     }
 }
 
-// Неизвестный протокол в файле не должен ронять весь конфиг
+// Неизвестный протокол в файле не должен ронять весь конфиг. Но и молча
+// подменять его нельзя: пишем предупреждение в журнал, а адрес профиля
+// normalize больше не стирает, даже если он не подходит новому протоколу.
 fn protocol_lenient<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Protocol, D::Error> {
     let text = String::deserialize(deserializer)?;
-    Ok(Protocol::parse(&text).unwrap_or(Protocol::Dns))
+    Ok(Protocol::parse(&text).unwrap_or_else(|| {
+        crate::logging::log_add("dnsconfig", &format!("неизвестный протокол DNS «{}» — считаю обычным DNS", text));
+        Protocol::Dns
+    }))
 }
 
 pub struct Provider {
@@ -124,10 +140,28 @@ pub fn provider(id: u8) -> Option<&'static Provider> {
 }
 
 pub fn supports(server: u8, protocol: Protocol) -> bool {
-    if server == CUSTOM_SERVER {
+    if is_custom(server) {
         return true;
     }
     provider(server).is_some_and(|p| p.protocols.contains(&protocol))
+}
+
+// «Свой DNS» (id 7, адрес живёт в профиле) и именованные свои серверы (id >= 8)
+pub fn is_custom(server: u8) -> bool {
+    server == CUSTOM_SERVER || server >= CUSTOM_BASE
+}
+
+// Именованный свой DNS-сервер из dns.json. Профиль может выбрать его: адрес и
+// протокол копируются в профиль, поэтому резолверу карточки не нужны.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomServer {
+    pub id: u8,
+    #[serde(default)]
+    pub name: String,
+    #[serde(deserialize_with = "protocol_lenient")]
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub address: String,
 }
 
 // Название, подпись и источник списка для каждой категории фильтрации
@@ -159,6 +193,19 @@ impl Rule {
             return self.previous.as_deref().and_then(|p| p.effective(now));
         }
         Some(self)
+    }
+}
+
+// Единый вид домена правила: нижний регистр без завершающей точки. С DNS-именем
+// он сравнивается так же, поэтому регистр в файле ничего не ломает.
+fn canonical_domain(domain: &str) -> String {
+    domain.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn canonical_rule(rule: &mut Rule) {
+    rule.domain = canonical_domain(&rule.domain);
+    if let Some(previous) = rule.previous.as_mut() {
+        canonical_rule(previous);
     }
 }
 
@@ -196,17 +243,21 @@ impl Profile {
     // При пересечении побеждает более точное правило (ads.example.com точнее,
     // чем example.com), временное разрешение перекрывает прежнее правило.
     pub fn rule_for(&self, domain: &str, now: u64) -> Option<&Rule> {
+        // Имена из DNS могут прийти в другом регистре (или с точкой на конце):
+        // сравнение без учёта регистра, иначе правило Example.COM. не сработает
+        let name = canonical_domain(domain);
         self.rules.iter()
-            .filter(|rule| rule.domain == domain || domain.ends_with(&format!(".{}", rule.domain)))
+            .filter(|rule| name == rule.domain || name.ends_with(&format!(".{}", rule.domain)))
             .filter_map(|rule| rule.effective(now))
             .max_by_key(|rule| rule.domain.len())
     }
 
     pub fn set_rule(&mut self, domain: &str, mode: u8, now: u64) {
+        let domain = canonical_domain(domain);
         let prior = self.rules.iter().find(|r| r.domain == domain).cloned();
         self.rules.retain(|r| r.domain != domain);
         let mut rule = Rule {
-            domain: domain.to_string(),
+            domain: domain.clone(),
             mode,
             until: if mode == RULE_TEMP { now + TEMP_RULE_MS } else { 0 },
             previous: None,
@@ -228,6 +279,7 @@ impl Profile {
     }
 
     pub fn remove_rule(&mut self, domain: &str) -> bool {
+        let domain = canonical_domain(domain);
         let before = self.rules.len();
         self.rules.retain(|r| r.domain != domain);
         before != self.rules.len()
@@ -240,9 +292,15 @@ impl Profile {
         for rule in std::mem::take(&mut self.rules) {
             if rule.mode == RULE_TEMP && now >= rule.until {
                 changed = true;
-                if let Some(previous) = rule.previous {
-                    if previous.mode != RULE_TEMP {
-                        kept.push(*previous);
+                // цепочка TEMP → TEMP → прежнее правило разворачивается целиком,
+                // а не обрывается на первом previous
+                let mut chain = rule.previous;
+                while let Some(mut item) = chain {
+                    if item.mode == RULE_TEMP && now >= item.until {
+                        chain = item.previous.take();
+                    } else {
+                        kept.push(*item);
+                        break;
                     }
                 }
             } else {
@@ -258,7 +316,9 @@ impl Profile {
         if self.name.chars().count() > 24 {
             self.name = self.name.chars().take(24).collect();
         }
-        if self.server != CUSTOM_SERVER && provider(self.server).is_none() {
+        // Свои серверы (7 и карточки >= 8) проверяются отдельно: существование
+        // карточки — в DnsConfig::normalize, адрес профиля — для id 7 ниже
+        if !is_custom(self.server) && provider(self.server).is_none() {
             self.server = 0;
         }
         if !supports(self.server, self.protocol) {
@@ -269,19 +329,27 @@ impl Profile {
             };
         }
         self.filters.resize(CATEGORY_COUNT, false);
+        // Домены правил приводятся к одному виду: иначе Example.COM. не совпадёт
+        // с именем из DNS, а дубликаты в разном регистре не схлопнутся
         let mut seen = std::collections::HashSet::new();
-        // Временное разрешение без срока считается истёкшим и убирается
-        self.rules.retain(|r| valid_domain(&r.domain) && !(r.mode == RULE_TEMP && r.until == 0) && seen.insert(r.domain.clone()));
-        for rule in &mut self.rules {
-            if rule.mode > RULE_TEMP {
-                rule.mode = RULE_BLOCK;
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for mut rule in std::mem::take(&mut self.rules) {
+            canonical_rule(&mut rule);
+            // Временное разрешение без срока считается истёкшим и убирается
+            if valid_domain(&rule.domain) && !(rule.mode == RULE_TEMP && rule.until == 0) && seen.insert(rule.domain.clone()) {
+                if rule.mode > RULE_TEMP {
+                    rule.mode = RULE_BLOCK;
+                }
+                rules.push(rule);
             }
         }
+        self.rules = rules;
         if self.custom() {
+            // Адрес не стираем даже при ошибке: normalize вызывается и при
+            // сохранении, а введённый сервер должен остаться в файле, чтобы его
+            // можно было исправить, а не вводить заново
             self.address = self.address.trim().to_string();
             parse_target(self.server, self.protocol, &self.address)?;
-        } else {
-            self.address.clear();
         }
         Ok(())
     }
@@ -293,6 +361,9 @@ pub struct DnsConfig {
     pub profiles: Vec<Profile>,
     pub active: usize,
     pub logging: bool,
+    // именованные свои DNS-серверы; в старом dns.json поля нет
+    #[serde(default)]
+    pub custom: Vec<CustomServer>,
 }
 
 impl Default for DnsConfig {
@@ -316,28 +387,95 @@ pub fn default_config() -> DnsConfig {
         ],
         active: 0,
         logging: true,
+        custom: Vec::new(),
+    }
+}
+
+fn mark_unparsed(path: &Path) {
+    *UNPARSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+}
+
+fn clear_unparsed(path: &Path) {
+    let mut guard = UNPARSED.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_deref() == Some(path) {
+        *guard = None;
+    }
+}
+
+fn is_unparsed(path: &Path) -> bool {
+    UNPARSED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(path)
+}
+
+// Битый файл не затирается, а откладывается рядом: профили и правила можно
+// вернуть из копии вручную
+fn preserve_corrupt(path: &Path) -> String {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    // dns.json → dns.json.corrupt-<timestamp>
+    let backup = path.with_extension(format!("json.corrupt-{}", stamp));
+    match std::fs::rename(path, &backup) {
+        Ok(()) => {
+            clear_unparsed(path);
+            format!("исходный файл сохранён как {}", backup.display())
+        }
+        Err(error) => {
+            mark_unparsed(path);
+            format!("копию сохранить не удалось ({}): запись поверх файла запрещена", error)
+        }
     }
 }
 
 impl DnsConfig {
     pub fn load(tools: &Path) -> DnsConfig {
-        let mut config = match std::fs::read(crate::paths::dns_config_path(tools)) {
-            Ok(data) => serde_json::from_slice::<DnsConfig>(&data).unwrap_or_default(),
-            Err(_) => DnsConfig::default(),
+        let path = crate::paths::dns_config_path(tools);
+        let mut config = match std::fs::read(&path) {
+            Ok(data) => match serde_json::from_slice::<DnsConfig>(&data) {
+                Ok(config) => {
+                    clear_unparsed(&path);
+                    config
+                }
+                Err(error) => {
+                    // Инвариант: файл, который не удалось разобрать, никогда не
+                    // перезаписывается — сначала копия .corrupt-<timestamp>
+                    let saved = preserve_corrupt(&path);
+                    crate::logging::log_add("dnsconfig", &format!("dns.json не разобран ({}): {}", error, saved));
+                    DnsConfig::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DnsConfig::default(),
+            Err(error) => {
+                // Файл есть, но не читается: сохранять поверх него тоже нельзя
+                mark_unparsed(&path);
+                crate::logging::log_add("dnsconfig", &format!("dns.json не прочитан ({}): запись поверх запрещена", error));
+                DnsConfig::default()
+            }
         };
         config.normalize();
         config
     }
 
     pub fn save(&self, tools: &Path) -> Result<(), String> {
-        crate::store::atomic_write_json(&crate::paths::dns_config_path(tools), self)
+        let path = crate::paths::dns_config_path(tools);
+        if is_unparsed(&path) {
+            return Err("dns.json не удалось прочитать или разобрать при загрузке: сохранение поверх него запрещено".into());
+        }
+        crate::store::atomic_write_json(&path, self)
     }
 
     pub fn profile(&self) -> &Profile {
-        &self.profiles[self.active.min(self.profiles.len() - 1)]
+        // normalize гарантирует непустой список, но прямой вызов не должен паниковать
+        match self.profiles.get(self.active.min(self.profiles.len().saturating_sub(1))) {
+            Some(profile) => profile,
+            None => {
+                static EMPTY: std::sync::OnceLock<Profile> = std::sync::OnceLock::new();
+                EMPTY.get_or_init(Profile::default)
+            }
+        }
     }
 
     pub fn profile_mut(&mut self) -> &mut Profile {
+        if self.profiles.is_empty() {
+            self.profiles.push(Profile::default());
+        }
         let index = self.active.min(self.profiles.len() - 1);
         &mut self.profiles[index]
     }
@@ -345,16 +483,34 @@ impl DnsConfig {
     // Чинит значения, которые не должны ронять резолвер или интерфейс
     pub fn normalize(&mut self) {
         if self.profiles.is_empty() {
-            *self = DnsConfig::default();
+            // Только профили: `*self = DnsConfig::default()` стирал custom и
+            // logging пользователя (файл {"profiles":[],"custom":[...]} терял
+            // свои серверы, и следующее сохранение закрепляло потерю)
+            self.profiles = DnsConfig::default().profiles;
+            self.active = 0;
         }
+        self.normalize_custom();
+        // Профиль мог ссылаться на отброшенную карточку: тогда он остаётся
+        // «Своим DNS» (7) с прежним адресом и протоколом, чтобы DNS не сломался
+        let custom_ids: std::collections::HashSet<u8> = self.custom.iter().map(|s| s.id).collect();
         let mut names: Vec<String> = Vec::new();
         let mut kept = Vec::with_capacity(self.profiles.len());
-        for mut profile in self.profiles.drain(..) {
-            if profile.normalize().is_err() {
-                // Свои правила не существуют без адреса своего сервера
+        for mut profile in std::mem::take(&mut self.profiles) {
+            let mut result = profile.normalize();
+            if profile.server >= CUSTOM_BASE && !custom_ids.contains(&profile.server) {
+                profile.server = CUSTOM_SERVER;
+                result = profile.normalize();
+            }
+            if result.is_err() {
+                // Свой сервер с невалидным адресом отключается (профиль уходит
+                // на провайдера по умолчанию), но сам адрес остаётся: normalize
+                // его больше не стирает, пользователь исправит опечатку
+                crate::logging::log_add(
+                    "dnsconfig",
+                    &format!("адрес DNS-сервера профиля «{}» невалиден: «{}» — профиль отключён", profile.name, profile.address),
+                );
                 profile.server = 0;
                 profile.protocol = Protocol::Doh;
-                profile.address.clear();
                 let _ = profile.normalize();
             }
             if profile.name.is_empty() {
@@ -375,6 +531,101 @@ impl DnsConfig {
         self.active = self.active.min(self.profiles.len() - 1);
     }
 
+    // Оставляет только валидные карточки: уникальные id из диапазона своих
+    // серверов, имя от 1 до 24 символов без управляющих, разбираемый адрес.
+    // Битые записи отбрасываются по одной, остальные серверы не страдают.
+    fn normalize_custom(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut kept = Vec::with_capacity(self.custom.len().min(CUSTOM_MAX));
+        for mut server in std::mem::take(&mut self.custom) {
+            if server.id < CUSTOM_BASE || server.id >= CUSTOM_BASE.saturating_add(CUSTOM_MAX as u8) {
+                continue;
+            }
+            server.name = server.name.trim().to_string();
+            if server.name.is_empty() || server.name.chars().any(char::is_control) {
+                continue;
+            }
+            if server.name.chars().count() > 24 {
+                server.name = server.name.chars().take(24).collect();
+            }
+            server.address = server.address.trim().to_string();
+            // Протокол уже приведён к Dns/Doh/Dot лояльным разбором
+            if parse_target(server.id, server.protocol, &server.address).is_err() {
+                continue;
+            }
+            if !seen.insert(server.id) || kept.len() >= CUSTOM_MAX {
+                continue;
+            }
+            kept.push(server);
+        }
+        kept.sort_by_key(|s| s.id);
+        self.custom = kept;
+    }
+
+    pub fn custom_server(&self, id: u8) -> Option<&CustomServer> {
+        self.custom.iter().find(|s| s.id == id)
+    }
+
+    // Наименьший свободный id своего сервера в диапазоне CUSTOM_BASE..+CUSTOM_MAX
+    fn free_custom_id(&self) -> Option<u8> {
+        (CUSTOM_BASE..CUSTOM_BASE + CUSTOM_MAX as u8).find(|id| self.custom.iter().all(|s| s.id != *id))
+    }
+
+    fn check_custom_name(&self, id: Option<u8>, name: &str) -> Result<(), String> {
+        // Имена на русском: сравнение без регистра должно быть Unicode-осознанным
+        if self.custom.iter().any(|s| Some(s.id) != id && s.name.to_lowercase() == name.to_lowercase()) {
+            return Err("Сервер с таким названием уже есть".into());
+        }
+        Ok(())
+    }
+
+    pub fn add_custom(&mut self, name: &str, protocol: Protocol, address: &str) -> Result<u8, String> {
+        if self.custom.len() >= CUSTOM_MAX {
+            return Err("Слишком много своих DNS-серверов".into());
+        }
+        let name = custom_name(name)?;
+        self.check_custom_name(None, &name)?;
+        let id = self.free_custom_id().ok_or("Слишком много своих DNS-серверов")?;
+        let address = address.trim().to_string();
+        parse_target(id, protocol, &address)?;
+        self.custom.push(CustomServer { id, name, protocol, address });
+        self.normalize();
+        Ok(id)
+    }
+
+    pub fn update_custom(&mut self, id: u8, name: &str, protocol: Protocol, address: &str) -> Result<(), String> {
+        if self.custom_server(id).is_none() {
+            return Err("Такого DNS-сервера нет".into());
+        }
+        let name = custom_name(name)?;
+        self.check_custom_name(Some(id), &name)?;
+        let address = address.trim().to_string();
+        parse_target(id, protocol, &address)?;
+        if let Some(server) = self.custom.iter_mut().find(|s| s.id == id) {
+            server.name = name;
+            server.protocol = protocol;
+            server.address = address;
+        }
+        self.normalize();
+        Ok(())
+    }
+
+    pub fn remove_custom(&mut self, id: u8) -> Result<(), String> {
+        let before = self.custom.len();
+        self.custom.retain(|s| s.id != id);
+        if self.custom.len() == before {
+            return Err("Такого DNS-сервера нет".into());
+        }
+        // Профили не теряют адрес и протокол: они остаются «Своим DNS» (7)
+        for profile in &mut self.profiles {
+            if profile.server == id {
+                profile.server = CUSTOM_SERVER;
+            }
+        }
+        self.normalize();
+        Ok(())
+    }
+
     pub fn prune_rules(&mut self, now: u64) -> bool {
         let mut changed = false;
         for profile in &mut self.profiles {
@@ -388,7 +639,9 @@ impl DnsConfig {
         if name.is_empty() || name.chars().count() > 24 || name.chars().any(char::is_control) {
             return Err("Название — от 1 до 24 символов в одну строку".into());
         }
-        if self.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
+        // Имена профилей на русском: сравнение без регистра должно быть
+        // Unicode-осознанным, иначе «Работа» и «работа» сосуществуют
+        if self.profiles.iter().any(|p| p.name.to_lowercase() == name.to_lowercase()) {
             return Err("Профиль с таким названием уже есть".into());
         }
         if self.profiles.len() >= 24 {
@@ -402,9 +655,55 @@ impl DnsConfig {
         self.active = self.profiles.len() - 1;
         Ok(self.active)
     }
+
+    // Переименование по тем же правилам, что и создание: имя от 1 до 24
+    // символов в одну строку и без дублей по регистру среди других профилей
+    pub fn rename_profile(&mut self, index: usize, name: &str) -> Result<(), String> {
+        if index >= self.profiles.len() {
+            return Err("Такого профиля нет".into());
+        }
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 24 || name.chars().any(char::is_control) {
+            return Err("Название — от 1 до 24 символов в одну строку".into());
+        }
+        if self.profiles.iter().enumerate().any(|(i, p)| i != index && p.name.to_lowercase() == name.to_lowercase()) {
+            return Err("Профиль с таким названием уже есть".into());
+        }
+        self.profiles[index].name = name.to_string();
+        Ok(())
+    }
+
+    // Удаление с сохранением осмысленного active: удалили до него — сдвиг на
+    // один, удалили его самого — встаём на следующего или на последнего
+    pub fn delete_profile(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.profiles.len() {
+            return Err("Такого профиля нет".into());
+        }
+        if self.profiles.len() <= 1 {
+            return Err("Нельзя удалить единственный профиль".into());
+        }
+        self.profiles.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        } else if index == self.active {
+            self.active = self.active.min(self.profiles.len() - 1);
+        }
+        Ok(())
+    }
 }
 
-// Строгий ASCII-домен: в DNS приходят уже punycode-имена, прочее не сработало бы
+// Имя своего DNS-сервера: та же строгость, что у названий профилей
+fn custom_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 24 || name.chars().any(char::is_control) {
+        return Err("Название — от 1 до 24 символов в одну строку".into());
+    }
+    Ok(name.to_string())
+}
+
+// Строгий ASCII-домен: в DNS приходят уже punycode-имена, прочее не сработало бы.
+// IDN в punycode здесь не конвертируется: крейта idna в зависимостях нет,
+// поэтому non-ASCII имя (пример.рф) нужно вводить уже как xn--….
 pub fn valid_domain(input: &str) -> bool {
     let s = input.trim().trim_end_matches('.');
     if s.is_empty() || s.len() > 253 || s.split('.').count() < 2 || s.parse::<IpAddr>().is_ok() {
@@ -459,7 +758,9 @@ fn port_number(port: Option<String>, default: u16) -> Result<u16, String> {
 }
 
 pub fn parse_target(server: u8, protocol: Protocol, address: &str) -> Result<Target, String> {
-    if server != CUSTOM_SERVER {
+    // «Свой DNS» и карточки >= 8 различаются только тем, откуда взят адрес:
+    // у id 7 он в профиле, у карточки — в CustomServer; разбор общий
+    if !is_custom(server) {
         let p = provider(server).ok_or("Неизвестный DNS-провайдер")?;
         let host = if protocol == Protocol::Dot { p.dot_host } else { p.host };
         return Ok(Target {
@@ -743,10 +1044,15 @@ mod tests {
         config.profiles[0].protocol = Protocol::Doh;
         config.normalize();
         assert_eq!((config.profile().server, config.profile().protocol), (2, Protocol::Dns));
+        config.logging = false;
+        config.custom = vec![CustomServer { id: CUSTOM_BASE, name: "Работа".into(), protocol: Protocol::Dns, address: "192.0.2.53".into() }];
         config.profiles.clear();
         config.normalize();
         assert_eq!(config.profiles.len(), 5);
         assert_eq!(config.active, 0);
+        // Пустой список профилей не должен стирать остальной конфиг
+        assert!(!config.logging, "logging сохранён");
+        assert_eq!(config.custom.len(), 1, "свои DNS-серверы сохранены");
     }
 
     #[test]
@@ -760,7 +1066,8 @@ mod tests {
         config.normalize();
         let p = config.profile();
         assert_eq!((p.server, p.protocol), (0, Protocol::Doh));
-        assert!(p.address.is_empty());
+        // Сервер отключён, но введённый адрес не потерян: его можно исправить
+        assert_eq!(p.address, "not a url");
         assert_eq!(p.name, "privacy 2");
         assert!(config.create_profile("PRIVACY").is_err());
         assert!(config.create_profile("   ").is_err());
@@ -776,6 +1083,47 @@ mod tests {
     }
 
     #[test]
+    fn profiles_are_renamed_with_the_same_rules_as_creation() {
+        let mut config = default_config();
+        config.rename_profile(0, "  Работа  ").unwrap();
+        assert_eq!(config.profiles[0].name, "Работа", "имя обрезано");
+        // дубль по регистру среди других профилей запрещён
+        assert!(config.rename_profile(1, "работа").is_err());
+        assert_eq!(config.profiles[1].name, "Gaming");
+        // своё же имя в другом регистре — не дубль
+        config.rename_profile(0, "РАБОТА").unwrap();
+        assert_eq!(config.profiles[0].name, "РАБОТА");
+        assert!(config.rename_profile(0, "   ").is_err());
+        assert!(config.rename_profile(0, "a\nb").is_err());
+        assert!(config.rename_profile(0, &"a".repeat(25)).is_err());
+        assert!(config.rename_profile(9, "X").is_err());
+        assert_eq!(config.profiles.len(), 5);
+    }
+
+    #[test]
+    fn deleting_profiles_keeps_active_pointing_at_a_real_one() {
+        let mut config = default_config();
+        // Удаление до активного сдвигает active на один
+        config.active = 3;
+        config.delete_profile(1).unwrap();
+        assert_eq!((config.profiles.len(), config.active), (4, 2));
+        assert_eq!(config.profile().name, "Maximum");
+        // Удаление активного: встаём на следующего, а если он был последним — на предыдущего
+        config.delete_profile(2).unwrap();
+        assert_eq!((config.profiles.len(), config.active), (3, 2));
+        assert_eq!(config.profile().name, "Custom");
+        config.active = 2;
+        config.delete_profile(2).unwrap();
+        assert_eq!((config.profiles.len(), config.active), (2, 1));
+        // Единственный профиль удалить нельзя
+        config.profiles.truncate(1);
+        config.active = 0;
+        assert!(config.delete_profile(0).is_err());
+        assert_eq!(config.profiles.len(), 1);
+        assert!(config.delete_profile(9).is_err());
+    }
+
+    #[test]
     fn custom_address_is_checked_against_the_protocol() {
         let mut config = default_config();
         config.active = 4;
@@ -787,12 +1135,13 @@ mod tests {
         let p = config.profile();
         assert!(p.custom());
         assert_eq!(p.address, "https://Dns.Example/dns-query");
-        // Тот же адрес с протоколом DoT — ошибка: профиль не остаётся со сломанным сервером
+        // Тот же адрес с протоколом DoT — ошибка: сервер отключается, но адрес
+        // остаётся в профиле (пользователь исправит протокол или адрес)
         let p = config.profile_mut();
         p.protocol = Protocol::Dot;
         config.normalize();
         assert_eq!((config.profile().server, config.profile().protocol), (0, Protocol::Doh));
-        assert!(config.profile().address.is_empty());
+        assert_eq!(config.profile().address, "https://Dns.Example/dns-query");
     }
 
     #[test]
@@ -821,5 +1170,186 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(DnsConfig::load(&dir), default_config());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_json_is_preserved_and_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("sentor-dns-corrupt-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = crate::paths::dns_config_path(&dir);
+        std::fs::write(&path, b"{broken").unwrap();
+        let loaded = DnsConfig::load(&dir);
+        assert_eq!(loaded, default_config());
+        let copies: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("dns.json.corrupt-"))
+            .collect();
+        assert_eq!(copies.len(), 1, "битый файл отложен в .corrupt-<timestamp>");
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), b"{broken");
+        assert!(!path.exists(), "исходный файл не остался под запись");
+        // Следующее сохранение пишет новый файл; исходные данные целы в копии
+        loaded.save(&dir).unwrap();
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), b"{broken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_domains_are_normalized_before_matching_and_dedup() {
+        let mut profile = Profile::default();
+        profile.rules = vec![
+            Rule { domain: "Example.COM.".into(), mode: RULE_BLOCK, until: 0, previous: None },
+            Rule { domain: "example.com".into(), mode: RULE_ALLOW, until: 0, previous: None },
+        ];
+        profile.normalize().unwrap();
+        assert_eq!(profile.rules.len(), 1, "дубликаты разного регистра схлопнуты");
+        assert_eq!(profile.rules[0].domain, "example.com");
+        // Имя из DNS в любом регистре находит правило
+        assert_eq!(profile.rule_for("WWW.Example.Com", now()).map(|r| r.mode), Some(RULE_BLOCK));
+    }
+
+    #[test]
+    fn expired_temporary_chain_is_unwrapped_to_the_real_rule() {
+        let mut profile = Profile::default();
+        // Старый файл мог сохранить TEMP → TEMP → ALLOW: разворачиваем целиком
+        profile.rules = vec![Rule {
+            domain: "chain.example".into(),
+            mode: RULE_TEMP,
+            until: now(),
+            previous: Some(Box::new(Rule {
+                domain: "chain.example".into(),
+                mode: RULE_TEMP,
+                until: now(),
+                previous: Some(Box::new(Rule { domain: "chain.example".into(), mode: RULE_ALLOW, until: 0, previous: None })),
+            })),
+        }];
+        assert!(profile.prune_rules(now()));
+        assert_eq!(profile.rules.len(), 1);
+        assert_eq!(profile.rules[0].mode, RULE_ALLOW);
+    }
+
+    #[test]
+    fn custom_ids_use_the_custom_target_branch() {
+        assert!(is_custom(CUSTOM_SERVER) && is_custom(CUSTOM_BASE) && is_custom(CUSTOM_BASE + 5));
+        assert!(!is_custom(0) && !is_custom(6));
+        assert!(supports(CUSTOM_BASE, Protocol::Doh) && supports(CUSTOM_BASE, Protocol::Dot));
+        let target = parse_target(CUSTOM_BASE, Protocol::Dns, "192.0.2.53").unwrap();
+        assert_eq!((target.host.as_str(), target.port), ("192.0.2.53", 53));
+        // Пустой адрес карточки — понятная ошибка, а не паника
+        assert_eq!(parse_target(CUSTOM_BASE, Protocol::Dns, " ").unwrap_err(), "Укажи адрес DNS-сервера");
+    }
+
+    #[test]
+    fn custom_servers_get_the_smallest_free_id_and_unique_names() {
+        let mut config = default_config();
+        let first = config.add_custom("Работа", Protocol::Doh, "https://dns.example/dns-query").unwrap();
+        assert_eq!(first, CUSTOM_BASE);
+        let second = config.add_custom(" Дом ", Protocol::Dns, " 192.0.2.53 ").unwrap();
+        assert_eq!(second, CUSTOM_BASE + 1);
+        assert_eq!(config.custom_server(second).unwrap().name, "Дом");
+        assert_eq!(config.custom_server(second).unwrap().address, "192.0.2.53");
+        // Освободившийся id занимается снова
+        config.remove_custom(first).unwrap();
+        assert_eq!(config.add_custom("Снова", Protocol::Dot, "dns.example").unwrap(), CUSTOM_BASE);
+        // Дубль имени без учёта регистра Unicode
+        assert!(config.add_custom("ДОМ", Protocol::Dns, "192.0.2.1").is_err());
+        // Невалидные имя, протокол через адрес и адрес
+        assert!(config.add_custom("   ", Protocol::Dns, "192.0.2.1").is_err());
+        assert!(config.add_custom("a\nb", Protocol::Dns, "192.0.2.1").is_err());
+        assert!(config.add_custom(&"a".repeat(25), Protocol::Dns, "192.0.2.1").is_err());
+        assert!(config.add_custom("ok", Protocol::Dns, "не адрес").is_err());
+        assert_eq!(config.custom.len(), 2, "неудачные добавления ничего не пишут");
+    }
+
+    #[test]
+    fn custom_servers_are_limited_to_sixteen() {
+        let mut config = default_config();
+        for i in 0..CUSTOM_MAX {
+            config.add_custom(&format!("S{}", i), Protocol::Dns, "192.0.2.1").unwrap();
+        }
+        assert_eq!(config.custom.len(), CUSTOM_MAX);
+        assert_eq!(config.custom.first().unwrap().id, CUSTOM_BASE);
+        assert_eq!(config.custom.last().unwrap().id, CUSTOM_BASE + CUSTOM_MAX as u8 - 1);
+        assert!(config.add_custom("Ещё", Protocol::Dns, "192.0.2.2").is_err());
+    }
+
+    #[test]
+    fn custom_server_update_replaces_fields_and_rejects_bad_input() {
+        let mut config = default_config();
+        let id = config.add_custom(" Старый ", Protocol::Doh, "https://dns.example/dns-query").unwrap();
+        assert_eq!(config.custom_server(id).unwrap().name, "Старый");
+        config.update_custom(id, "Новый", Protocol::Dot, "dot.example").unwrap();
+        let server = config.custom_server(id).unwrap();
+        assert_eq!((server.name.as_str(), server.protocol, server.address.as_str()), ("Новый", Protocol::Dot, "dot.example"));
+        assert!(config.update_custom(id, "  ", Protocol::Dns, "192.0.2.1").is_err());
+        assert!(config.update_custom(id, "Новый", Protocol::Dns, "dns example").is_err());
+        assert!(config.update_custom(99, "X", Protocol::Dns, "192.0.2.1").is_err());
+        // Неудачные правки не тронули прежние значения
+        assert_eq!(config.custom_server(id).unwrap().address, "dot.example");
+    }
+
+    #[test]
+    fn removing_a_custom_server_keeps_the_profile_address_on_id_seven() {
+        let mut config = default_config();
+        config.active = 4;
+        let id = config.add_custom("Работа", Protocol::Dot, "dns.example").unwrap();
+        let profile = config.profile_mut();
+        profile.server = id;
+        profile.protocol = Protocol::Dot;
+        profile.address = "dns.example".into();
+        config.normalize();
+        assert_eq!(config.profile().server, id);
+        config.remove_custom(id).unwrap();
+        let profile = config.profile();
+        assert_eq!(
+            (profile.server, profile.protocol, profile.address.as_str()),
+            (CUSTOM_SERVER, Protocol::Dot, "dns.example"),
+            "адрес и протокол сохранены, DNS не сломался"
+        );
+        assert!(config.remove_custom(id).is_err());
+    }
+
+    #[test]
+    fn normalize_drops_invalid_custom_servers_and_rescues_profiles() {
+        let mut config = default_config();
+        config.active = 4;
+        config.custom = vec![
+            CustomServer { id: CUSTOM_BASE, name: "  Хороший  ".into(), protocol: Protocol::Doh, address: " https://dns.example/dns-query ".into() },
+            // дубль id: остаётся первая запись
+            CustomServer { id: CUSTOM_BASE, name: "Дубль".into(), protocol: Protocol::Dns, address: "192.0.2.1".into() },
+            // невалидный адрес
+            CustomServer { id: CUSTOM_BASE + 1, name: "Плохой".into(), protocol: Protocol::Dns, address: "не адрес".into() },
+            // пустое имя
+            CustomServer { id: CUSTOM_BASE + 2, name: "   ".into(), protocol: Protocol::Dns, address: "192.0.2.2".into() },
+            // id встроенного провайдера в списке своих недопустим
+            CustomServer { id: 3, name: "Чужой".into(), protocol: Protocol::Dns, address: "192.0.2.3".into() },
+        ];
+        let profile = config.profile_mut();
+        profile.server = CUSTOM_BASE + 1;
+        profile.protocol = Protocol::Dns;
+        profile.address = "192.0.2.9".into();
+        config.normalize();
+        assert_eq!(config.custom.len(), 1);
+        let server = &config.custom[0];
+        assert_eq!(
+            (server.id, server.name.as_str(), server.address.as_str()),
+            (CUSTOM_BASE, "Хороший", "https://dns.example/dns-query")
+        );
+        // Карточки больше нет: профиль остался «Своим DNS» с прежним адресом
+        let profile = config.profile();
+        assert_eq!((profile.server, profile.protocol, profile.address.as_str()), (CUSTOM_SERVER, Protocol::Dns, "192.0.2.9"));
+    }
+
+    #[test]
+    fn old_config_without_custom_field_still_loads() {
+        let config: DnsConfig = serde_json::from_str(
+            r#"{"profiles":[{"name":"X","server":0,"protocol":"doh"}],"active":0,"logging":true}"#,
+        )
+        .unwrap();
+        assert!(config.custom.is_empty());
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(text.contains("\"custom\":[]"), "{}", text);
     }
 }

@@ -17,10 +17,19 @@ const EDGE = ['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', 'C
   .find(file => existsSync(file));
 if (!EDGE) throw new Error('Edge not found');
 const args = process.argv.slice(2);
-const option = (name, fallback) => { const index = args.indexOf(name); return index < 0 ? fallback : args[index + 1]; };
+const option = (name, fallback) => {
+  const index = args.indexOf(name);
+  if (index < 0) return fallback;
+  const value = args[index + 1];
+  // --shots/--pose без значения раньше давали undefined и молча ломали прогон
+  if (value === undefined || value.startsWith('--')) throw new Error(`опция ${name} требует значение`);
+  return value;
+};
 const shots = option('--shots', '');
 const light = args.includes('--light');
 const only = option('--pose', '');
+// --quick: только сценарный прогон (клики), без скриншотов
+const quick = args.includes('--quick');
 const page = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), 'dns-ui-test.html')).href;
 
 const profile = path.join(tmpdir(), 'sentor-dns-ui-edge-' + process.pid);
@@ -88,7 +97,7 @@ if (!only) {
   if (problems.length) console.log('\nConsole problems:\n' + [...new Set(problems)].map(text => '  ' + text).join('\n'));
 }
 
-if (shots) {
+if (shots && !quick) {
   mkdirSync(shots, { recursive: true });
   const poses = light ? [['overview-light', 'tab=0'], ['filters-light', 'tab=2'], ['journal-light', 'tab=3']] : [
     ['overview', 'tab=0'], ['overview-off', 'tab=0&shot=off'], ['servers', 'tab=1'], ['server-dialog', 'tab=1&shot=server'],

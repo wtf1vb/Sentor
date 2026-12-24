@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::dnsconfig::{self as cfg, CATEGORIES, DnsConfig, Protocol, PROVIDERS, RULE_TEMP};
+use crate::dnsconfig::{self as cfg, CATEGORIES, DnsConfig, Protocol, PROVIDERS, RULE_ALLOW, RULE_TEMP};
 use crate::dnsengine;
 use crate::dnsupstream::{self as up, Exchanger, Upstream};
 use crate::logging::log_add;
@@ -17,28 +17,101 @@ use crate::store;
 
 pub const RANGES: [&str; 4] = ["1h", "24h", "7d", "30d"];
 
+// Замок на файл dns.json для всего процесса: правки из интерфейса и со страницы
+// блокировки (мост перехватчика, без AppState) не перетирают друг друга
+static DNS_FILE: Mutex<()> = Mutex::new(());
+
+// Замок на dns.json между процессами: резолвер (отдельный процесс) тоже правит
+// файл. Это лок-файл рядом, открытый на Windows без совместного доступа. Если
+// его не удалось взять за LOCK_WAIT, правку НЕ выполняем: иначе два
+// read-modify-write шли бы параллельно и последний писатель терял бы изменения
+// другого (правило «Разрешить» или сохранённый профиль исчезали бы молча).
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+pub(crate) struct DnsFileGuard {
+    // порядок полей = порядок освобождения: сначала файл, потом процессный замок,
+    // иначе между ними другой поток увидел бы замок занятым самим собой
+    _file: Option<std::fs::File>,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn lock_dns_file(tools: &Path) -> Result<DnsFileGuard, String> {
+    let process = DNS_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = lock_across_processes(tools)?;
+    Ok(DnsFileGuard { _process: process, _file: file })
+}
+
+#[cfg(windows)]
+fn lock_across_processes(tools: &Path) -> Result<Option<std::fs::File>, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // рядом с dns.json: dns.json → dns.lock
+    let path = crate::paths::dns_config_path(tools).with_extension("lock");
+    let started = Instant::now();
+    loop {
+        match std::fs::OpenOptions::new().create(true).read(true).write(true).share_mode(0).open(&path) {
+            Ok(file) => return Ok(Some(file)),
+            Err(_) if started.elapsed() < LOCK_WAIT => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                let message = format!(
+                    "межпроцессный замок {} не получен за {:?}: {} — правка отменена, чтобы не потерять чужие изменения",
+                    path.display(), LOCK_WAIT, error
+                );
+                log_add("adsdns", &message);
+                return Err(message);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn lock_across_processes(_tools: &Path) -> Result<Option<std::fs::File>, String> {
+    Ok(None)
+}
+
 // ---------- события резолвера → общий журнал ----------
 
-// (pid резолвера, id последнего перенесённого события)
+// (pid резолвера, id последнего перенесённого события) — ровно то, что ждёт
+// Ring::after: «since = последний увиденный id», а не следующий
 static EVENT_CURSOR: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 // Резолвер — отдельный процесс: его сообщения приходят по каналу управления и
 // попадают в общий журнал, чтобы быть видными в панели «Логи»
 pub fn import_events(tools: &Path) {
+    // Курсор читается и обновляется под замком, а сетевой запрос к резолверу
+    // идёт БЕЗ него: иначе каждый опрос вкладки (на неотвечающем резолвере это
+    // секунды) выстраивал бы остальные опросы в очередь на этом мьютексе.
     let (pid, since) = *EVENT_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(page) = dnsengine::request(tools, "log", &[("pid", json!(pid)), ("since", json!(since))]) else {
         return;
     };
     let new_pid = page["pid"].as_u64().unwrap_or(pid);
-    let next = page["next"].as_u64().unwrap_or(since);
+    let next = page["next"].as_u64().unwrap_or(since + 1);
+    let same = new_pid == pid;
+    let mut cursor = EVENT_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+    // Пока шёл запрос, другой опрос уже перенёс эти строки: не дублируем
+    if *cursor != (pid, since) {
+        return;
+    }
+    let mut texts = Vec::new();
     if let Some(rows) = page["rows"].as_array() {
         for row in rows {
+            let id = row["id"].as_u64().unwrap_or(0);
+            // после reset сервер отдаёт и уже перенесённые строки
+            if same && since != 0 && id <= since {
+                continue;
+            }
             if let Some(text) = row["text"].as_str() {
-                log_add("adsdns", text);
+                texts.push(text.to_string());
             }
         }
     }
-    *EVENT_CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = (new_pid, next);
+    // next от сервера — следующий свободный id; курсор хранит последний перенесённый
+    *cursor = (new_pid, next.saturating_sub(1).max(if same { since } else { 0 }));
+    drop(cursor);
+    // Запись в журнал (диск) тоже без замка курсора
+    for text in texts {
+        log_add("adsdns", &text);
+    }
 }
 
 // последние события резолвера — почему, например, не прошёл тестовый запрос
@@ -69,7 +142,38 @@ pub fn power_action_finished() {
 }
 
 fn power_action_in_flight() -> bool {
-    POWER_ACTION.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < POWER_ACTION_MAX)
+    let mut action = POWER_ACTION.lock().unwrap_or_else(|e| e.into_inner());
+    match action.as_ref().map(|at| at.elapsed()) {
+        Some(elapsed) if elapsed < POWER_ACTION_MAX => true,
+        Some(_) => {
+            // истёкший маркер снимаем: иначе он висел бы до следующего действия
+            *action = None;
+            false
+        }
+        None => false,
+    }
+}
+
+// foreign_dns() перечисляет адаптеры и читает реестр/netsh синхронно на каждый
+// опрос вкладки; короткий кэш убирает лишние обращения, не скрывая смену DNS
+static FOREIGN_DNS: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+const FOREIGN_DNS_TTL: Duration = Duration::from_secs(3);
+
+fn foreign_dns_cached() -> Option<String> {
+    // Проверка кэша под коротким замком; перечисление адаптеров и чтение
+    // реестра (foreign_dns) идут БЕЗ него, иначе все опросы вкладки ждали бы
+    // один медленный обход системы
+    {
+        let cache = FOREIGN_DNS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, value)) = cache.as_ref() {
+            if at.elapsed() < FOREIGN_DNS_TTL {
+                return value.clone();
+            }
+        }
+    }
+    let value = crate::adsdns::foreign_dns();
+    *FOREIGN_DNS.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), value.clone()));
+    value
 }
 
 fn provider_json(provider: &cfg::Provider) -> Value {
@@ -95,6 +199,21 @@ fn custom_provider_json() -> Value {
         "logo": "+",
         "protocols": protocols,
         "ips": Vec::<&str>::new(),
+        "custom": true,
+    })
+}
+
+// Именованный свой сервер: адрес берётся из карточки dns.json
+fn custom_server_json(server: &cfg::CustomServer) -> Value {
+    json!({
+        "id": server.id,
+        "name": server.name,
+        "desc": server.address,
+        "color": "#abaec5",
+        "logo": "+",
+        "protocols": ["dns", "doh", "dot"],
+        "ips": Vec::<&str>::new(),
+        "custom": true,
     })
 }
 
@@ -122,6 +241,8 @@ pub fn state(tools: &Path, power: bool, vpn: bool) -> Value {
                 "on": profile.filters.get(category) == Some(&true),
                 "size": list.and_then(|l| l["size"].as_u64()).unwrap_or(0),
                 "loaded": list.and_then(|l| l["loaded"].as_bool()).unwrap_or(false),
+                // список не распаковался: категория включена, но пуста
+                "failed": list.and_then(|l| l["failed"].as_bool()).unwrap_or(false),
             })
         })
         .collect();
@@ -129,7 +250,7 @@ pub fn state(tools: &Path, power: bool, vpn: bool) -> Value {
     // резолвер жив, а DNS адаптеров смотрит мимо него (переключить не удалось,
     // адаптер поднялся заново с чужим DNS): защита ничего не перехватывает
     let unswitched =
-        running.then(|| crate::adsdns::foreign_dns().map(|left| format!("DNS адаптеров не переключён: {}", left))).flatten();
+        running.then(|| foreign_dns_cached().map(|left| format!("DNS адаптеров не переключён: {}", left))).flatten();
     // защита включена, а резолвера нет или он не в системе: либо ещё поднимается
     // и переключается, либо не поднялся
     let stalled = power && (!running || unswitched.is_some());
@@ -156,7 +277,11 @@ pub fn state(tools: &Path, power: bool, vpn: bool) -> Value {
         // «Блокировать всегда» из настроек VPN блокирует всегда, выключить его здесь нельзя
         "always": {"name": cfg::ALWAYS_LIST_LABEL, "size": resolver.and_then(|s| s["always"].as_u64())},
         "vpn": vpn,
-        "providers": PROVIDERS.iter().map(provider_json).chain([custom_provider_json()]).collect::<Vec<_>>(),
+        // встроенные провайдеры, «Свой DNS» (7) и именованные свои серверы по id
+        "providers": PROVIDERS.iter().map(provider_json)
+            .chain([custom_provider_json()])
+            .chain(config.custom.iter().map(custom_server_json))
+            .collect::<Vec<_>>(),
         "protocols": protocols,
         "ranges": RANGES,
     })
@@ -203,17 +328,18 @@ pub fn clear_journal(tools: &Path) -> Value {
 fn edit(app: &AppState, change: impl FnOnce(&mut DnsConfig) -> Result<(), String>) -> Result<Value, String> {
     let tools = app.tools();
     {
-        let _guard = app.dns_store.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_dns_file(&tools)?;
         let mut config = DnsConfig::load(&tools);
         config.prune_rules(dnsengine::now_ms());
         change(&mut config)?;
         config.normalize();
         config.save(&tools)?;
-        // перезагрузка может грузить списки — резолвер отвечает, когда применит
-        if let Err(error) = dnsengine::request(&tools, "reload", &[]) {
-            if crate::adsdns::adsdns_running(&tools) {
-                log_add("adsdns", &format!("резолвер не подтвердил применение правил: {}", error));
-            }
+    }
+    // Перезагрузка может грузить списки (до 30 с): после сохранения и вне замка,
+    // иначе другие правки и второй процесс ждали бы её.
+    if let Err(error) = dnsengine::request(&tools, "reload", &[]) {
+        if crate::adsdns::adsdns_running(&tools) {
+            log_add("adsdns", &format!("резолвер не подтвердил применение правил: {}", error));
         }
     }
     Ok(state_of(app))
@@ -233,6 +359,14 @@ pub fn create_profile(app: &AppState, name: &str) -> Result<Value, String> {
     edit(app, |config| config.create_profile(name).map(|_| ()))
 }
 
+pub fn rename_profile(app: &AppState, index: usize, name: &str) -> Result<Value, String> {
+    edit(app, |config| config.rename_profile(index, name))
+}
+
+pub fn delete_profile(app: &AppState, index: usize) -> Result<Value, String> {
+    edit(app, |config| config.delete_profile(index))
+}
+
 pub fn set_filter(app: &AppState, index: usize, on: bool) -> Result<Value, String> {
     edit(app, |config| {
         let flag = config.profile_mut().filters.get_mut(index).ok_or("Такой категории нет")?;
@@ -241,22 +375,45 @@ pub fn set_filter(app: &AppState, index: usize, on: bool) -> Result<Value, Strin
     })
 }
 
-// Провайдер и протокол для текущего профиля; address — только для «Свой DNS»
+// Провайдер и протокол для текущего профиля; address — только для своих серверов
 pub fn set_server(app: &AppState, server: u8, protocol: &str, address: &str) -> Result<Value, String> {
-    let protocol = Protocol::parse(protocol).ok_or("Неизвестный протокол DNS")?;
-    if server != cfg::CUSTOM_SERVER && !cfg::supports(server, protocol) {
-        return Err("Этот провайдер не поддерживает такой протокол".into());
-    }
-    // Адрес своего сервера проверяется до сохранения: normalize починил бы
-    // неверный адрес молчаливой заменой провайдера, а здесь нужна ошибка
-    cfg::parse_target(server, protocol, address.trim())?;
     edit(app, |config| {
+        let mut protocol = Protocol::parse(protocol).ok_or("Неизвестный протокол DNS")?;
+        let mut address = address.trim().to_string();
+        if server >= cfg::CUSTOM_BASE {
+            // Выбор карточки без адреса: берём адрес и протокол из неё же
+            let card = config.custom_server(server).ok_or("Такого DNS-сервера нет")?.clone();
+            if address.is_empty() {
+                protocol = card.protocol;
+                address = card.address;
+            }
+        } else if server != cfg::CUSTOM_SERVER && !cfg::supports(server, protocol) {
+            return Err("Этот провайдер не поддерживает такой протокол".into());
+        }
+        // Адрес своего сервера проверяется до сохранения: normalize починил бы
+        // неверный адрес молчаливой заменой провайдера, а здесь нужна ошибка
+        cfg::parse_target(server, protocol, &address)?;
         let profile = config.profile_mut();
         profile.server = server;
         profile.protocol = protocol;
-        profile.address = address.trim().to_string();
+        profile.address = address;
         Ok(())
     })
+}
+
+// Карточки своих DNS-серверов: те же проверки и сохранение, что у профилей
+pub fn custom_add(app: &AppState, name: &str, protocol: &str, address: &str) -> Result<Value, String> {
+    let protocol = Protocol::parse(protocol).ok_or("Неизвестный протокол DNS")?;
+    edit(app, |config| config.add_custom(name, protocol, address).map(|_| ()))
+}
+
+pub fn custom_update(app: &AppState, id: u8, name: &str, protocol: &str, address: &str) -> Result<Value, String> {
+    let protocol = Protocol::parse(protocol).ok_or("Неизвестный протокол DNS")?;
+    edit(app, |config| config.update_custom(id, name, protocol, address))
+}
+
+pub fn custom_remove(app: &AppState, id: u8) -> Result<Value, String> {
+    edit(app, |config| config.remove_custom(id))
 }
 
 pub fn set_rule(app: &AppState, domain: &str, mode: u8) -> Result<Value, String> {
@@ -271,11 +428,40 @@ pub fn set_rule(app: &AppState, domain: &str, mode: u8) -> Result<Value, String>
 }
 
 pub fn remove_rule(app: &AppState, domain: &str) -> Result<Value, String> {
-    let domain = cfg::normalize_domain(domain).unwrap_or_else(|| domain.trim().to_lowercase());
+    // Та же нормализация, что при вставке: иначе сырая строка не совпала бы с
+    // сохранённым правилом и удаление молча ничего не сделало бы
+    let domain = cfg::normalize_domain(domain).ok_or("Это не похоже на домен (например, example.com)")?;
     edit(app, |config| {
-        config.profile_mut().remove_rule(&domain);
-        Ok(())
+        if config.profile_mut().remove_rule(&domain) {
+            Ok(())
+        } else {
+            Err(format!("Правила для {} нет", domain))
+        }
     })
+}
+
+// «Разрешить» со страницы блокировки: тот же путь, что edit(), но AppState здесь
+// нет — вызывается из моста перехватчика HTTPS. mode — RULE_ALLOW (пока единственный)
+pub fn allow_domain(tools: &Path, domain: &str, mode: u8) -> Result<(), String> {
+    if mode != RULE_ALLOW {
+        return Err("Со страницы можно только разрешить домен".into());
+    }
+    let domain = cfg::normalize_domain(domain).ok_or("Это не похоже на домен (например, example.com)")?;
+    {
+        let _guard = lock_dns_file(tools)?;
+        let mut config = DnsConfig::load(tools);
+        config.prune_rules(dnsengine::now_ms());
+        config.profile_mut().set_rule(&domain, RULE_ALLOW, dnsengine::now_ms());
+        config.normalize();
+        config.save(tools)?;
+    }
+    // Перезагрузка может грузить списки: после сохранения и вне замка
+    if let Err(error) = dnsengine::request(tools, "reload", &[]) {
+        if crate::adsdns::adsdns_running(tools) {
+            log_add("adsdns", &format!("резолвер не подтвердил применение правил: {}", error));
+        }
+    }
+    Ok(())
 }
 
 pub fn set_logging(app: &AppState, on: bool) -> Result<Value, String> {
@@ -313,9 +499,25 @@ const COMPARE_PARALLEL: usize = 8; // одновременно
 const COMPARE_GIVEUP: usize = 6; // столько сбоев — провайдер не отвечает, дальше не ждём
 const COMPARE_TIMEOUT: Duration = Duration::from_secs(3);
 const COMPARE_DEADLINE: Duration = Duration::from_secs(15);
+// Проверка одного сервера короче: хватает понять, отвечает ли он
+const CHECK_REQUESTS: usize = 12; // запросов
+const CHECK_PARALLEL: usize = 3; // одновременно
+const CHECK_TIMEOUT: Duration = Duration::from_secs(2); // на попытку
+const CHECK_DEADLINE: Duration = Duration::from_secs(5); // на весь замер
 
 fn rounded(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
+}
+
+// Доля успешных от фактически выполненных запросов, %: дедлайн мог остановить
+// замер раньше плана, и делить на план тогда нечестно
+fn success_share(ok: usize, failed: usize) -> f64 {
+    let attempts = ok + failed;
+    if attempts == 0 {
+        0.0
+    } else {
+        rounded(ok as f64 * 100.0 / attempts as f64)
+    }
 }
 
 // Место в таблице: выше — надёжнее, при равенстве — быстрее
@@ -323,17 +525,27 @@ fn rank(row: &Value) -> (f64, f64) {
     (row["success"].as_f64().unwrap_or(0.0), -row["median"].as_f64().unwrap_or(f64::MAX))
 }
 
-// Один провайдер: COMPARE_REQUESTS запросов COMPARE_PARALLEL потоками по его
-// первому шифрованному протоколу. Успех — ответ за время не дольше таймаута.
-fn bench(ex: &Exchanger, provider: &cfg::Provider, protocol: Protocol, query: &[u8]) -> Value {
+// Строка сбоя в том же формате, что и удачный замер: интерфейс разбирает их одинаково
+fn failed_row(id: u8, name: &str, protocol: &str, error: String) -> Value {
+    json!({"id": id, "name": name, "protocol": protocol,
+        "ok": 0, "failed": 0, "success": 0, "min": 0, "median": 0, "p95": 0, "max": 0, "error": error})
+}
+
+// Общий замер цели: requests запросов parallel потоками, каждая попытка не
+// дольше timeout, весь замер не дольше deadline. Формат строки — как у DnsCompare.
+fn bench_target(
+    ex: &Exchanger,
+    id: u8,
+    name: &str,
+    protocol: Protocol,
+    target: cfg::Target,
+    query: &[u8],
+    requests: usize,
+    parallel: usize,
+    deadline: Duration,
+    timeout: Duration,
+) -> Value {
     let started = Instant::now();
-    let failed = |error: String| {
-        json!({"id": provider.id, "name": provider.name, "protocol": protocol.key().to_lowercase(),
-            "ok": 0, "failed": 0, "success": 0, "min": 0, "median": 0, "p95": 0, "max": 0, "error": error})
-    };
-    let Ok(target) = cfg::parse_target(provider.id, protocol, "") else {
-        return failed("адрес провайдера не разобран".into());
-    };
     let upstream = Upstream {
         label: format!("{}:{}", protocol.key().to_lowercase(), target.host),
         transport: up::Transport::of(protocol),
@@ -346,15 +558,15 @@ fn bench(ex: &Exchanger, provider: &cfg::Provider, protocol: Protocol, query: &[
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let (ex, upstream, query) = (ex, &upstream, query);
     std::thread::scope(|scope| {
-        for _ in 0..COMPARE_PARALLEL {
+        for _ in 0..parallel.max(1) {
             let (done, stop, samples, errors) = (&done, &stop, &samples, &errors);
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    let left = COMPARE_DEADLINE.saturating_sub(started.elapsed());
-                    if left.is_zero() || done.fetch_add(1, Ordering::Relaxed) >= COMPARE_REQUESTS {
+                    let left = deadline.saturating_sub(started.elapsed());
+                    if left.is_zero() || done.fetch_add(1, Ordering::Relaxed) >= requests {
                         return;
                     }
-                    match ex.measure(&upstream, query, COMPARE_TIMEOUT.min(left)) {
+                    match ex.measure(&upstream, query, timeout.min(left)) {
                         Ok(elapsed) => samples.lock().unwrap_or_else(|e| e.into_inner()).push(elapsed.as_secs_f64() * 1000.0),
                         Err(error) => {
                             let mut errors = errors.lock().unwrap_or_else(|e| e.into_inner());
@@ -372,14 +584,14 @@ fn bench(ex: &Exchanger, provider: &cfg::Provider, protocol: Protocol, query: &[
     ms.sort_by(|a, b| a.total_cmp(b));
     let errors = errors.into_inner().unwrap_or_else(|e| e.into_inner());
     let pick = |share: f64| ms.get(((ms.len().max(1) - 1) as f64 * share).round() as usize).copied().unwrap_or(0.0);
-    let success = if ms.is_empty() { 0.0 } else { rounded(ms.len() as f64 * 100.0 / COMPARE_REQUESTS as f64) };
+    let success = success_share(ms.len(), errors.len());
     json!({
-        "id": provider.id,
-        "name": provider.name,
+        "id": id,
+        "name": name,
         "protocol": protocol.key().to_lowercase(),
         "ok": ms.len(),
         "failed": errors.len(),
-        // доля успешных от планового числа запросов, %
+        // доля успешных от фактически выполненных запросов, %
         "success": rounded(success),
         "min": rounded(pick(0.0)),
         "median": rounded(pick(0.5)),
@@ -389,18 +601,92 @@ fn bench(ex: &Exchanger, provider: &cfg::Provider, protocol: Protocol, query: &[
     })
 }
 
-// Все провайдеры параллельно; в таблице первыми идут самые надёжные, при
-// равенстве — с меньшей медианной задержкой. Mullvad и Quad9 не предлагают
-// DoH (HTTP/2) — для них берётся DoT.
+// Задача сравнения: встроенный провайдер или «Свой DNS» активного профиля
+struct CompareJob {
+    id: u8,
+    name: String,
+    protocol: Protocol,
+    target: cfg::Target,
+}
+
+// Что сравнивает «Найти лучший DNS»: все провайдеры таблицы, «Свой DNS»
+// активного профиля и все именованные свои серверы. Mullvad и Quad9 не
+// предлагают DoH (HTTP/2) — для них берётся DoT.
+fn compare_targets(config: &DnsConfig) -> Vec<CompareJob> {
+    let mut jobs = Vec::with_capacity(PROVIDERS.len() + 1 + config.custom.len());
+    for provider in PROVIDERS {
+        let protocol = provider.protocols.iter().copied().find(|p| p.encrypted()).unwrap_or(Protocol::Dns);
+        if let Ok(target) = cfg::parse_target(provider.id, protocol, "") {
+            jobs.push(CompareJob { id: provider.id, name: provider.name.to_string(), protocol, target });
+        }
+    }
+    // Дедупликация по (протокол, адрес): одна и та же точка не меряется дважды —
+    // ни между карточками, ни с «Своим DNS» активного профиля
+    let mut seen: std::collections::HashSet<(&'static str, String)> = std::collections::HashSet::new();
+    let profile = config.profile();
+    if profile.server == cfg::CUSTOM_SERVER && !profile.address.trim().is_empty() {
+        // Невалидный адрес не должен ломать сравнение провайдеров: просто пропускаем
+        if let Ok(target) = cfg::parse_target(cfg::CUSTOM_SERVER, profile.protocol, &profile.address) {
+            seen.insert((profile.protocol.key(), profile.address.trim().to_string()));
+            jobs.push(CompareJob {
+                id: cfg::CUSTOM_SERVER,
+                name: format!("{} ({})", cfg::CUSTOM_PROVIDER_NAME, profile.address.trim()),
+                protocol: profile.protocol,
+                target,
+            });
+        }
+    }
+    for server in &config.custom {
+        if let Ok(target) = cfg::parse_target(server.id, server.protocol, &server.address) {
+            if seen.insert((server.protocol.key(), server.address.trim().to_string())) {
+                jobs.push(CompareJob { id: server.id, name: server.name.clone(), protocol: server.protocol, target });
+            }
+        }
+    }
+    jobs
+}
+
+// Одна задача списка с параметрами «Найти лучший DNS»
+fn bench(ex: &Exchanger, job: &CompareJob, query: &[u8]) -> Value {
+    bench_target(ex, job.id, &job.name, job.protocol, job.target.clone(), query,
+        COMPARE_REQUESTS, COMPARE_PARALLEL, COMPARE_DEADLINE, COMPARE_TIMEOUT)
+}
+
+// Проверка отдельного сервера из интерфейса: короткий замер в том же формате
+// строки, что и «Найти лучший DNS». protocol приходит строкой, как из формы.
+pub fn check_server(server: u8, protocol: &str, address: &str) -> Value {
+    let name = if cfg::is_custom(server) {
+        cfg::CUSTOM_PROVIDER_NAME.to_string()
+    } else {
+        cfg::provider(server).map(|p| p.name.to_string()).unwrap_or_else(|| "DNS".to_string())
+    };
+    let Some(parsed) = Protocol::parse(protocol) else {
+        let unknown = protocol.trim().to_ascii_lowercase();
+        return failed_row(server, &name, &unknown, "Неизвестный протокол DNS".into());
+    };
+    let target = match cfg::parse_target(server, parsed, address.trim()) {
+        Ok(target) => target,
+        Err(error) => return failed_row(server, &name, &parsed.key().to_lowercase(), error),
+    };
+    let query = up::build_query(0x5eed, "example.com", 1);
+    let ex = Exchanger::with_pool(CHECK_PARALLEL + 1);
+    bench_target(&ex, server, &name, parsed, target, &query,
+        CHECK_REQUESTS, CHECK_PARALLEL, CHECK_DEADLINE, CHECK_TIMEOUT)
+}
+
+// Все задачи параллельно; в таблице первыми идут самые надёжные, при
+// равенстве — с меньшей медианной задержкой.
 pub fn compare() -> Value {
     let query = up::build_query(0x5eed, "example.com", 1);
     let ex = Exchanger::with_pool(COMPARE_PARALLEL + 2);
+    // compare() не получает AppState: каталог и конфиг читаем сами, как dnsblock
+    let tools = crate::paths::find_tools_dir();
+    let jobs = compare_targets(&DnsConfig::load(&tools));
     let rows = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for provider in PROVIDERS {
-            let protocol = provider.protocols.iter().copied().find(|p| p.encrypted()).unwrap_or(Protocol::Dns);
+        for job in &jobs {
             let (rows, ex, query) = (&rows, &ex, &query);
-            scope.spawn(move || rows.lock().unwrap_or_else(|e| e.into_inner()).push(bench(ex, &provider, protocol, query)));
+            scope.spawn(move || rows.lock().unwrap_or_else(|e| e.into_inner()).push(bench(ex, job, query)));
         }
     });
     let mut rows = rows.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -411,7 +697,15 @@ pub fn compare() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dnsconfig::{CUSTOM_SERVER, RULE_BLOCK};
+    use crate::dnsconfig::{CustomServer, CUSTOM_BASE, CUSTOM_SERVER, RULE_BLOCK};
+
+    // Маркер действия «тумблер защиты» глобальный: тесты, которые его ставят,
+    // идут по очереди, иначе один видит хвост другого
+    static POWER_TEST: Mutex<()> = Mutex::new(());
+
+    fn power_test() -> std::sync::MutexGuard<'static, ()> {
+        POWER_TEST.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     // AppState с каталогом tools во временном папке: ничего не заденет в D:\NetTools
     fn app(tag: &str) -> AppState {
@@ -491,7 +785,45 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_rule_needs_a_valid_existing_domain() {
+        let app = app("remove");
+        assert!(remove_rule(&app, "не домен").is_err(), "невалидный домен не удаляет сырую строку");
+        assert!(remove_rule(&app, "missing.example").is_err(), "правила нет — это ошибка, а не тишина");
+        set_rule(&app, "example.com", RULE_BLOCK).unwrap();
+        assert!(remove_rule(&app, " Example.COM. ").is_ok(), "та же нормализация, что при вставке");
+        assert!(DnsConfig::load(&app.tools()).profile().rules.is_empty());
+    }
+
+    #[test]
+    fn success_share_counts_only_requests_actually_made() {
+        assert_eq!(success_share(3, 1), 75.0);
+        assert_eq!(success_share(1, 0), 100.0);
+        assert_eq!(success_share(0, 0), 0.0);
+    }
+
+    #[test]
+    fn the_config_lock_is_released_after_use() {
+        let app = app("lock");
+        let tools = app.tools();
+        {
+            let _guard = lock_dns_file(&tools).unwrap();
+        }
+        // Повторный захват того же файла не должен зависнуть
+        let _guard = lock_dns_file(&tools).unwrap();
+    }
+
+    #[test]
+    fn an_expired_power_marker_is_cleared_on_read() {
+        let _power = power_test();
+        let old = Instant::now().checked_sub(POWER_ACTION_MAX + Duration::from_secs(1)).unwrap();
+        *POWER_ACTION.lock().unwrap() = Some(old);
+        assert!(!power_action_in_flight());
+        assert!(POWER_ACTION.lock().unwrap().is_none(), "истёкший маркер снят");
+    }
+
+    #[test]
     fn power_switch_follows_the_vpn_setting() {
+        let _power = power_test();
         let app = app("power");
         let tools = app.tools();
         assert_eq!(store::load_vpn_settings(&tools).ads_block.unwrap_or(false), false);
@@ -506,6 +838,7 @@ mod tests {
 
     #[test]
     fn a_stalled_protection_reports_the_reason_instead_of_starting() {
+        let _power = power_test();
         let app = app("stalled");
         let tools = app.tools();
         set_power(&app, true).unwrap();
@@ -530,6 +863,7 @@ mod tests {
 
     #[test]
     fn a_live_resolver_without_switched_dns_is_not_shown_as_protection() {
+        let _power = power_test();
         let app = app("unswitched");
         let tools = app.tools();
         set_power(&app, true).unwrap();
@@ -565,6 +899,116 @@ mod tests {
         assert!(recent_events(&tools).is_empty());
     }
 
+    #[test]
+    fn a_custom_profile_adds_its_server_to_the_compare_list() {
+        // По умолчанию своего адреса нет: сравниваются только провайдеры таблицы
+        let config = DnsConfig::default();
+        assert_eq!(compare_targets(&config).len(), PROVIDERS.len());
+        let mut config = DnsConfig::default();
+        config.active = 4;
+        let profile = config.profile_mut();
+        profile.server = CUSTOM_SERVER;
+        profile.protocol = Protocol::Doh;
+        profile.address = "https://dns.example/dns-query".into();
+        let jobs = compare_targets(&config);
+        assert_eq!(jobs.len(), PROVIDERS.len() + 1);
+        let custom = jobs.last().unwrap();
+        assert_eq!((custom.id, custom.name.as_str(), custom.protocol), (CUSTOM_SERVER, "Свой DNS (https://dns.example/dns-query)", Protocol::Doh));
+        assert_eq!((custom.target.host.as_str(), custom.target.port), ("dns.example", 443));
+        // Невалидный или пустой адрес строку не добавляет, но и провайдеров не теряет
+        config.profile_mut().address = "not a url".into();
+        assert_eq!(compare_targets(&config).len(), PROVIDERS.len());
+        config.profile_mut().address.clear();
+        assert_eq!(compare_targets(&config).len(), PROVIDERS.len());
+    }
+
+    #[test]
+    fn compare_includes_every_custom_server_and_deduplicates() {
+        let mut config = DnsConfig::default();
+        config.active = 4;
+        config.custom = vec![
+            CustomServer { id: CUSTOM_BASE, name: "Работа".into(), protocol: Protocol::Doh, address: "https://dns.example/dns-query".into() },
+            CustomServer { id: CUSTOM_BASE + 1, name: "Дом".into(), protocol: Protocol::Dns, address: "192.0.2.53".into() },
+            // Та же точка, что у id 7 активного профиля: вторая строка не нужна
+            CustomServer { id: CUSTOM_BASE + 2, name: "Копия".into(), protocol: Protocol::Doh, address: "https://dns.example/dns-query".into() },
+        ];
+        let profile = config.profile_mut();
+        profile.server = CUSTOM_SERVER;
+        profile.protocol = Protocol::Doh;
+        profile.address = "https://dns.example/dns-query".into();
+        let jobs = compare_targets(&config);
+        assert_eq!(jobs.len(), PROVIDERS.len() + 2, "id 7 и «Дом», дубли пропущены");
+        let ids: Vec<u8> = jobs[PROVIDERS.len()..].iter().map(|job| job.id).collect();
+        assert_eq!(ids, [CUSTOM_SERVER, CUSTOM_BASE + 1]);
+        // Невалидная карточка не ломает список
+        config.custom.push(CustomServer { id: CUSTOM_BASE + 3, name: "Плохая".into(), protocol: Protocol::Dns, address: "не адрес".into() });
+        assert_eq!(compare_targets(&config).len(), PROVIDERS.len() + 2);
+    }
+
+    #[test]
+    fn state_lists_custom_servers_after_the_builtin_and_id_seven() {
+        let app = app("custom-state");
+        let state = custom_add(&app, "Работа", "doh", "https://dns.example/dns-query").unwrap();
+        let providers = state["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), PROVIDERS.len() + 2);
+        assert_eq!(providers[7]["custom"], true, "id 7 тоже помечен как свой");
+        let last = providers.last().unwrap();
+        assert_eq!(
+            (last["id"].as_u64().unwrap(), last["name"].as_str().unwrap()),
+            (CUSTOM_BASE as u64, "Работа")
+        );
+        assert_eq!((last["desc"].as_str().unwrap(), last["custom"].as_bool().unwrap()), ("https://dns.example/dns-query", true));
+        assert_eq!(last["protocols"], json!(["dns", "doh", "dot"]));
+        assert_eq!(last["ips"], json!([]));
+    }
+
+    #[test]
+    fn custom_server_commands_validate_and_save() {
+        let app = app("custom-edit");
+        let tools = app.tools();
+        assert!(custom_add(&app, "", "dns", "192.0.2.1").is_err());
+        assert!(custom_add(&app, "X", "quic", "192.0.2.1").is_err());
+        assert!(custom_add(&app, "X", "dns", "не адрес").is_err());
+        let state = custom_add(&app, "Работа", "doh", "https://dns.example/dns-query").unwrap();
+        assert_eq!(state["providers"].as_array().unwrap().len(), PROVIDERS.len() + 2);
+        assert!(custom_add(&app, "работа", "dns", "192.0.2.1").is_err(), "дубль имени без регистра");
+        let id = DnsConfig::load(&tools).custom[0].id;
+        // Выбор карточки без адреса копирует протокол и адрес в профиль
+        let state = set_server(&app, id, "dns", "").unwrap();
+        let profile = &state["profiles"][0];
+        assert_eq!(
+            (profile["server"].as_u64(), profile["protocol"].as_str(), profile["address"].as_str()),
+            (Some(id as u64), Some("doh"), Some("https://dns.example/dns-query"))
+        );
+        // Карточки нет — понятная ошибка
+        assert!(set_server(&app, id + 1, "dns", "").is_err());
+        let state = custom_update(&app, id, "Дом", "dot", "dns.example").unwrap();
+        assert_eq!(state["providers"].as_array().unwrap().last().unwrap()["name"], "Дом");
+        let state = custom_remove(&app, id).unwrap();
+        assert_eq!(state["providers"].as_array().unwrap().len(), PROVIDERS.len() + 1);
+        // Профиль остался «Своим DNS» с прежним адресом
+        assert_eq!(
+            (state["profiles"][0]["server"].as_u64(), state["profiles"][0]["address"].as_str()),
+            (Some(CUSTOM_SERVER as u64), Some("https://dns.example/dns-query"))
+        );
+    }
+
+    #[test]
+    fn check_server_rejects_bad_input_without_going_to_the_network() {
+        let row = check_server(CUSTOM_SERVER, "quic", "dns.example");
+        assert_eq!((row["id"].as_u64(), row["name"].as_str(), row["protocol"].as_str()), (Some(7), Some("Свой DNS"), Some("quic")));
+        assert_eq!((row["ok"].as_u64(), row["success"].as_u64(), row["error"].as_str()), (Some(0), Some(0), Some("Неизвестный протокол DNS")));
+        let row = check_server(CUSTOM_SERVER, "doh", "http://dns.example/q");
+        assert_eq!(row["error"], "Адрес DoH начинается с https://");
+        // Именованный свой сервер идёт по той же ветке parse_target
+        let row = check_server(CUSTOM_BASE, "dns", "");
+        assert_eq!((row["name"].as_str(), row["error"].as_str()), (Some("Свой DNS"), Some("Укажи адрес DNS-сервера")));
+        let row = check_server(CUSTOM_BASE, "dns", "dns example");
+        assert_eq!(row["error"], "В адресе не должно быть пробелов и служебных символов");
+        let row = check_server(CUSTOM_BASE, "doh", "https://dns.example");
+        assert_eq!(row["error"], "Укажи путь после имени, например /dns-query");
+    }
+
     // Живая сеть: запускается только явно — `cargo test dns_compare_live -- --ignored`
     #[test]
     #[ignore]
@@ -573,7 +1017,9 @@ mod tests {
         let result = compare();
         eprintln!("compare took {:?}\n{}", started.elapsed(), serde_json::to_string_pretty(&result).unwrap());
         let rows = result["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), PROVIDERS.len());
+        // На боевой машине активный профиль может указывать на свой сервер
+        let expected = compare_targets(&DnsConfig::load(&crate::paths::find_tools_dir())).len();
+        assert_eq!(rows.len(), expected);
         for pair in rows.windows(2) {
             let (a, b) = (rank(&pair[0]), rank(&pair[1]));
             assert!(a >= b, "{:?} должен стоять не позже {:?}", pair[0], pair[1]);

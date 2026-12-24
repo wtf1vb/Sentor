@@ -32,8 +32,7 @@
     ToolSources: [],
     PwdttConnect: ['id'], PwdttDisconnect: [], PwdttImportLink: ['link'], PwdttLog: [],
     PwdttRemoveServer: ['id'], PwdttSaveServer: ['s'], PwdttSendCaptcha: ['token'],
-    PwdttServers: [], PwdttStatus: [],
-    PwdttVkAccountStatus: [], PwdttVkAccountLogin: [], PwdttVkAccountLogout: [],
+    PwdttServers: [], PwdttStatus: [], PwdttTeamsReset: [],
     CqsttConnect: ['id'], CqsttDisconnect: [], CqsttImportLink: ['link'], CqsttLog: [],
     CqsttRemoveServer: ['id'], CqsttSaveServer: ['s'], CqsttSendCaptcha: ['token'],
     CqsttServers: [], CqsttStatus: [],
@@ -44,6 +43,12 @@
     VpnRefreshAllSubscriptions: [], VpnRefreshSubscription: ['id'], VpnRemove: ['id'],
     VpnRemoveSubscription: ['id'], VpnServersGeo: [], VpnServersGeoFor: ['ids'], VpnServices: [], VpnSetSettings: ['s'],
     VpnStartServiceChecks: [], VpnStatus: [], VpnTraffic: [],
+    // Перехват подписок (Happ/Incy): сессия перехвата и импорт строк журнала.
+    // Tauri ждёт camelCase-ключи для Rust-параметров row_id/name/indices.
+    HappCaptureStart: ['seconds'], HappCaptureStop: [], HappCaptureState: [],
+    HappCaptureImport: ['rowId', 'name', 'indices'],
+    // Импорт подписок из локальной SQLite-базы Incy (incy.db)
+    IncyImportScan: [], IncyImport: ['subId', 'name', 'mode'],
     TrafficState: [], TrafficChart: ['range'], TrafficUsage: [], TrafficIcons: ['paths'],
     TrafficSysState: [], TrafficSysChart: ['range'], TrafficSysUsage: [],
     TrafficReport: ['days'], TrafficMonitorChart: ['range', 'source'], TrafficAlerts: [],
@@ -54,7 +59,11 @@
     // тумблер защиты и замер провайдеров (commands.rs)
     DnsState: [], DnsJournal: ['since', 'pid'], DnsChart: ['range'], DnsClearJournal: [],
     DnsSelectProfile: ['index'], DnsCreateProfile: ['name'],
-    DnsSetServer: ['server', 'protocol', 'address'], DnsSetFilter: ['index', 'on'],
+    DnsRenameProfile: ['index', 'name'], DnsDeleteProfile: ['index'],
+    DnsSetServer: ['server', 'protocol', 'address'], DnsCheckServer: ['server', 'protocol', 'address'],
+    DnsCustomAdd: ['name', 'protocol', 'address'], DnsCustomUpdate: ['id', 'name', 'protocol', 'address'],
+    DnsCustomRemove: ['id'],
+    DnsSetFilter: ['index', 'on'],
     DnsSetRule: ['domain', 'mode'], DnsRemoveRule: ['domain'],
     DnsSetLogging: ['on'], DnsSetPower: ['on'], DnsCompare: [], DnsPruneRules: [],
   };
@@ -72,8 +81,11 @@
   window.go = { main: { App: App } };
 
   // Wails fires multi-arg events as positional callback args; the Rust port emits a JSON array.
+  // Раскладку определяет сама подписка (сколько аргументов объявил колбэк), а
+  // не форма payload: массив из одного элемента (список id и т.п.) больше не
+  // разлетается по одному аргументу в однопараметричный колбэк.
   function fire(cb, payload) {
-    if (Array.isArray(payload) && payload.length > 1) cb.apply(null, payload);
+    if (Array.isArray(payload) && cb.length > 1) cb.apply(null, payload);
     else cb(payload);
   }
 
@@ -83,15 +95,27 @@
       var arr = (listeners[event] = listeners[event] || []);
       var unlisten = null;
       var unsubscribed = false;
-      T.event.listen(event, function (e) { fire(cb, e.payload); }).then(function (u) {
+      // события, пришедшие до resolve listen, копим: раньше они терялись
+      var pending = [];
+      var deliver = function (payload) {
+        if (unsubscribed) return;
+        if (unlisten === null) pending.push(payload);
+        else fire(cb, payload);
+      };
+      T.event.listen(event, function (e) { deliver(e.payload); }).then(function (u) {
         // отписка могла прийти раньше resolve listen: раньше слушатель
         // утекал навсегда (unlisten был ещё null)
         if (unsubscribed) { u(); return; }
         unlisten = u;
         arr.push(u);
+        while (pending.length) fire(cb, pending.shift());
+      }).catch(function (error) {
+        pending.length = 0;
+        console.warn('[sentor-shim] не удалось подписаться на событие ' + event + ':', error);
       });
       return function () {
         unsubscribed = true;
+        pending.length = 0;
         if (unlisten) {
           unlisten();
           var i = arr.indexOf(unlisten);

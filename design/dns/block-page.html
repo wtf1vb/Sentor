@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Доступ ограничен — chat.z.ai · Sentor DNS</title>
+<script>
+// Только для макета: ?theme=dark | ?theme=light. Без параметра — как в системе.
+(function(){var t=new URLSearchParams(location.search).get('theme');if(t==='dark'||t==='light')document.documentElement.dataset.theme=t;})();
+</script>
+<style>
+:root{color-scheme:dark;
+  --bg:#0e1018;--card:#161924;--surface:#1d2130;--line:#292c3c;--text:#f4f5fc;--secondary:#c3c7d9;--muted:#9ba2bb;
+  --accent:#b39aff;--tint:#a98aff1a;--green:#50ddb4;--glow:#a98aff26;--shadow:0 12px 50px #0005}
+@media (prefers-color-scheme:light){:root:not([data-theme=dark]){color-scheme:light;
+  --bg:#f3f4fb;--card:#fff;--surface:#f2f3fa;--line:#dbdeeb;--text:#181b32;--secondary:#42465e;--muted:#60677e;
+  --accent:#6841d4;--tint:#8957ff17;--green:#008961;--glow:#8957ff1f;--shadow:0 14px 54px #47306920}}
+:root[data-theme=light]{color-scheme:light;
+  --bg:#f3f4fb;--card:#fff;--surface:#f2f3fa;--line:#dbdeeb;--text:#181b32;--secondary:#42465e;--muted:#60677e;
+  --accent:#6841d4;--tint:#8957ff17;--green:#008961;--glow:#8957ff1f;--shadow:0 14px 54px #47306920}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;color:var(--text);-webkit-font-smoothing:antialiased;
+  background:radial-gradient(70% 55% at 50% -10%,var(--glow),transparent 70%) var(--bg);
+  min-height:100vh;display:grid;place-items:center;padding:24px}
+.wrap{width:100%;max-width:560px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px;box-shadow:var(--shadow)}
+.head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:22px}
+.brand{display:inline-flex;align-items:center;gap:10px;font-size:13px;font-weight:600;color:var(--secondary)}
+.mark{height:36px;width:36px;border-radius:11px;display:inline-grid;place-items:center;background:var(--tint);color:var(--accent);flex:none}
+.card[data-state=allowed] .mark{color:var(--green);background:color-mix(in srgb,var(--green) 14%,transparent)}
+.mark svg{width:21px;height:21px}
+.code{font-size:40px;font-weight:700;line-height:1;letter-spacing:-1px;color:var(--accent);font-variant-numeric:tabular-nums}
+h1{margin:0 0 8px;font-size:24px;line-height:1.25;font-weight:650;letter-spacing:-.01em}
+.lead{margin:0;color:var(--secondary);font-size:15px;line-height:1.55}
+.host{color:var(--text);font-weight:600;overflow-wrap:anywhere}
+.facts{margin:20px 0 22px;padding:3px 16px;background:var(--surface);border-radius:12px;font-size:13px}
+.facts>div{display:grid;grid-template-columns:92px 1fr;gap:12px;padding:9px 0;align-items:center}
+.facts>div+div{border-top:1px solid var(--line)}
+dt{color:var(--muted)} dd{margin:0;color:var(--text);font-weight:500}
+.cat{display:inline-flex;align-items:center;gap:8px}
+.cat svg{width:17px;height:17px;color:var(--accent);flex:none}
+.actions{display:flex;gap:10px;flex-wrap:wrap}
+.btn{min-height:40px;padding:9px 18px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);
+  font:inherit;font-weight:600;font-size:14px;line-height:1.35;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  transition:background .12s,filter .12s,border-color .12s}
+.btn svg{width:17px;height:17px;flex:none}
+.btn:hover:not(:disabled){background:color-mix(in srgb,var(--accent) 7%,var(--card));border-color:color-mix(in srgb,var(--line),var(--muted) 37%)}
+.btn.primary{background:linear-gradient(135deg,#9367f8,#7544e4);color:#fff;border-color:#9874fa;box-shadow:0 3px 12px #6539e126}
+.btn.primary:hover:not(:disabled){background:linear-gradient(135deg,#9367f8,#7544e4);filter:brightness(1.1)}
+.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.btn:disabled{opacity:.7;cursor:default}
+.spin{width:15px;height:15px;border-radius:50%;border:2px solid #fff5;border-top-color:#fff;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.hint{margin:14px 0 0;font-size:12.5px;line-height:1.55;color:var(--muted)}
+.hint b{color:var(--secondary);font-weight:600}
+.foot{margin-top:14px;text-align:center;font-size:12px;color:var(--muted)}
+.demo{margin-top:8px;text-align:center;font-size:12px;color:var(--muted)}
+.demo a{color:var(--accent);font-weight:600;text-decoration:none}
+.demo a:hover{text-decoration:underline}
+@media (max-width:480px){
+  .card{padding:22px 18px}.code{font-size:32px}.facts>div{grid-template-columns:78px 1fr}
+  .actions .btn{flex:1 1 100%}
+}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <section class="card" id="card" aria-labelledby="title">
+    <header class="head">
+      <span class="brand"><span class="mark" id="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.2c0 4.4-2.9 7.3-7 8.8-4.1-1.5-7-4.4-7-8.8V6l7-3z"/><path d="M5 3.5 19.5 21"/></svg>
+      </span>Sentor DNS</span>
+      <span class="code" aria-hidden="true">403</span>
+    </header>
+
+    <div aria-live="polite">
+      <h1 id="title">Доступ ограничен</h1>
+      <p class="lead" id="lead">Sentor DNS заблокировал <b class="host">chat.z.ai</b></p>
+    </div>
+
+    <dl class="facts" id="facts">
+      <div><dt>Причина</dt><dd><span class="cat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 3 19h18L12 4z"/><path d="M12 10v4.5"/><path d="M12 17.2v.1"/></svg>Вредоносные домены</span></dd></div>
+      <div><dt>Список</dt><dd>HaGeZi TIF</dd></div>
+      <div><dt>Профиль</dt><dd>Privacy</dd></div>
+      <div><dt>Время</dt><dd>19.12.2026, 19:52</dd></div>
+    </dl>
+
+    <div class="actions">
+      <button class="btn primary" id="allow" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>Разрешить</button>
+      <button class="btn" id="pass" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>Разрешить один раз</button>
+      <button class="btn" id="ignore" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"/><path d="m11 6-6 6 6 6"/></svg>Проигнорировать</button>
+    </div>
+    <p class="hint" id="hint"><b>Разрешить</b> добавит домен в «Мои правила» профиля Privacy и откроет сайт. <b>Проигнорировать</b> вернёт назад — домен останется заблокированным.</p>
+  </section>
+  <p class="foot">403 Forbidden · Sentor DNS</p>
+  <p class="demo">Макет · тема: <a href="?theme=dark">тёмная</a> · <a href="?theme=light">светлая</a> · <a href="?">системная</a></p>
+</main>
+<script>
+(function(){
+  var card=document.getElementById('card'), title=document.getElementById('title'), lead=document.getElementById('lead'),
+      mark=document.getElementById('mark'), hint=document.getElementById('hint'), facts=document.getElementById('facts'),
+      allowBtn=document.getElementById('allow'), passBtn=document.getElementById('pass'), ignoreBtn=document.getElementById('ignore');
+  var initial={title:title.innerHTML, lead:lead.innerHTML, mark:mark.innerHTML, hint:hint.innerHTML, allow:allowBtn.innerHTML, pass:passBtn.innerHTML};
+  var icons={
+    allowed:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.2c0 4.4-2.9 7.3-7 8.8-4.1-1.5-7-4.4-7-8.8V6l7-3z"/><path d="m8.3 12.2 2.6 2.6 4.8-5"/></svg>',
+    ignored:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.2c0 4.4-2.9 7.3-7 8.8-4.1-1.5-7-4.4-7-8.8V6l7-3z"/><path d="M5 3.5 19.5 21"/></svg>'
+  };
+  var resetTimer;
+  function lock(value){allowBtn.disabled=passBtn.disabled=ignoreBtn.disabled=value;}
+  function reset(){
+    clearTimeout(resetTimer);
+    delete card.dataset.state; delete card.dataset.note;
+    title.innerHTML=initial.title; lead.innerHTML=initial.lead; mark.innerHTML=initial.mark; hint.innerHTML=initial.hint;
+    allowBtn.innerHTML=initial.allow; passBtn.innerHTML=initial.pass; facts.hidden=false; lock(false);
+  }
+  // В приложении: POST на адрес страницы с одноразовым ключом, затем переход на исходный адрес.
+  allowBtn.addEventListener('click',function(){
+    if(allowBtn.disabled)return;
+    lock(true);
+    allowBtn.innerHTML='<span class="spin" aria-hidden="true"></span>Разрешаю…';
+    setTimeout(function(){
+      card.dataset.state='allowed';
+      mark.innerHTML=icons.allowed; facts.hidden=true;
+      title.textContent='Домен разрешён';
+      lead.innerHTML='<b class="host">chat.z.ai</b> добавлен в «Мои правила» профиля Privacy. Открываю сайт…';
+      hint.innerHTML='Если сайт не открылся сам, обновите страницу через минуту.';
+      // В приложении здесь: setTimeout(function(){location.replace(исходный адрес);},1200);
+      resetTimer=setTimeout(reset,4000); // только для макета
+    },800); // в приложении — время ответа Sentor
+  });
+  // Одноразовый пропуск: в приложении правило не сохраняется, сайт открыт 2 минуты.
+  passBtn.addEventListener('click',function(){
+    if(passBtn.disabled)return;
+    lock(true);
+    passBtn.innerHTML='<span class="spin" aria-hidden="true"></span>Пропускаю…';
+    setTimeout(function(){
+      card.dataset.state='allowed'; mark.innerHTML=icons.allowed; facts.hidden=true;
+      title.textContent='Пропущено на 2 минуты';
+      lead.innerHTML='<b class="host">chat.z.ai</b> пропущен на 2 минуты без сохранения правила. Открываю сайт…';
+      hint.innerHTML='Через 2 минуты домен снова будет блокироваться.';
+      resetTimer=setTimeout(reset,4000); // только для макета
+    },800);
+  });
+  // В приложении: history.back(); эта заглушка показывает случай «открывать назад некуда».
+  ignoreBtn.addEventListener('click',function(){
+    lock(true);
+    card.dataset.state='ignored'; facts.hidden=true;
+    title.textContent='Назад вернуться некуда';
+    lead.innerHTML='Вкладку можно закрыть. <b class="host">chat.z.ai</b> остаётся заблокированным.';
+    hint.innerHTML='Разрешить домен можно в любой момент: Sentor → DNS → «Логи» → выбрать домен.';
+    resetTimer=setTimeout(reset,4000); // только для макета
+  });
+  // Только для макета: ?state=allowed | ?state=ignored — показать состояние сразу.
+  var demo=new URLSearchParams(location.search).get('state');
+  if(demo==='allowed')setTimeout(function(){allowBtn.click();},50);
+  if(demo==='ignored')setTimeout(function(){ignoreBtn.click();},50);
+})();
+</script>
+</body>
+</html>

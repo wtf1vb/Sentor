@@ -71,8 +71,14 @@ pub fn vpn_tcp_ping(host: &str, port: i32, timeout: Duration) -> i64 {
     };
     // Перебираем ВСЕ адреса (A + AAAA): первый из резолва может быть нерабочим
     // (битый AAAA/приоритет v6) — раньше это давало ложный «сервер мёртв».
+    // Общий бюджет timeout на весь перебор, а не на каждый адрес: иначе при
+    // нескольких адресах одно тестирование висело минуты.
     for addr in addrs {
-        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+        let remaining = timeout.saturating_sub(t0.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        if TcpStream::connect_timeout(&addr, remaining).is_ok() {
             return t0.elapsed().as_millis() as i64;
         }
     }
@@ -118,7 +124,9 @@ impl PingPermit {
         let max = max.clamp(1, PING_CORES_HARD_CAP);
         let mut active = PING_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         while *active >= max {
-            active = PING_CV.wait(active).unwrap();
+            // poison-safe, как и остальные локи файла: паника другого воркера
+            // не должна каскадно убивать пинг
+            active = PING_CV.wait(active).unwrap_or_else(|e| e.into_inner());
         }
         *active += 1;
         PingPermit
@@ -164,9 +172,15 @@ pub fn vpn_ping(tools: &Path, id: &str) -> i64 {
     let Ok(addrs) = target.to_socket_addrs() else {
         return -1;
     };
-    // как в vpn_tcp_ping: перебираем все адреса резолва
+    // как в vpn_tcp_ping: перебираем все адреса резолва с ОБЩИМ бюджетом 4 с
+    // (полный таймаут на каждый адрес при нескольких A/AAAA висел минутами)
+    let budget = Duration::from_secs(4);
     for addr in addrs {
-        if TcpStream::connect_timeout(&addr, Duration::from_secs(4)).is_ok() {
+        let remaining = budget.saturating_sub(t0.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        if TcpStream::connect_timeout(&addr, remaining).is_ok() {
             return t0.elapsed().as_millis() as i64;
         }
     }
@@ -242,6 +256,9 @@ pub fn vpn_ping_through(state: &crate::state::AppState, id: &str) -> i64 {
         _ => Err("неизвестное ядро".into()),
     };
     if build_ok.is_err() {
+        // конфиг уже мог быть создан частично записанным до ошибки —
+        // в отличие от остальных путей, здесь файл раньше не удалялся
+        let _ = std::fs::remove_file(&cfg_path);
         return -1;
     }
     use std::os::windows::process::CommandExt;

@@ -52,15 +52,73 @@ pub fn embedded(name: &str) -> Option<&'static [u8]> {
 // пайпа заполняется, ребёнок блокируется на write, try_wait никогда не вернёт
 // Some — раньше это давало 30-секундное зависание и убитый процесс с потерей
 // вывода. Читаем байты: вывод cmd-утилит не UTF-8 (cp866) — lossy.
+// Отдаём данные порциями: даже если пайп держит внук, уже прочитанное не теряется.
 fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
-    s: R,
+    mut s: R,
     tx: std::sync::mpsc::Sender<Vec<u8>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut s = s;
-        let _ = s.read_to_end(&mut buf);
-        let _ = tx.send(buf);
+        let mut chunk = [0u8; 4096];
+        loop {
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(chunk[..n].to_vec()).is_err() {
+                        break; // получатель уже вернулся
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+// Сбор читателей с ограничением: после kill потомок мог оставить пайп открытым
+// (внук унаследовал stdout/stderr), и бесконечный join вешал вызывающий поток
+// вопреки таймауту. Не дождались — бросаем поток: он завершится сам, когда
+// пайп закроется.
+fn wait_readers(readers: Vec<std::thread::JoinHandle<()>>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    for r in readers {
+        while !r.is_finished() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if r.is_finished() {
+            let _ = r.join();
+        }
+    }
+}
+
+fn collect_output(rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Ok(s) = rx.try_recv() {
+        out.extend_from_slice(&s);
+    }
+    out
+}
+
+// write_file_atomic: tmp в том же каталоге + sync_all + rename. Прямая запись
+// в целевой путь при сбое (диск, блокировка работающим процессом) оставляла
+// усечённый exe, который выглядел установленным до следующей переустановки.
+fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+    let _ = std::fs::remove_file(&tmp);
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("create {}: {}", tmp.display(), e))?;
+        f.write_all(data).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+        f.sync_all().map_err(|e| format!("sync {}: {}", tmp.display(), e))
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {}: {}", path.display(), e)
     })
 }
 
@@ -98,13 +156,8 @@ pub fn run_hidden_code(exe: &str, args: &[&str]) -> Result<(Vec<u8>, Option<i32>
                 if Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    for r in readers {
-                        let _ = r.join();
-                    }
-                    let mut out = Vec::new();
-                    while let Ok(s) = rx.try_recv() {
-                        out.extend_from_slice(&s);
-                    }
+                    wait_readers(readers, Duration::from_millis(500));
+                    let out = collect_output(&rx);
                     let tail = String::from_utf8_lossy(&out);
                     let tail = tail.trim();
                     if tail.is_empty() {
@@ -114,17 +167,18 @@ pub fn run_hidden_code(exe: &str, args: &[&str]) -> Result<(Vec<u8>, Option<i32>
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                // не бросаем ребёнка и потоки-читатели: убиваем, дожидаемся
+                // (ограниченно) и только потом возвращаем ошибку
+                let _ = child.kill();
+                let _ = child.wait();
+                wait_readers(readers, Duration::from_millis(500));
+                return Err(e.to_string());
+            }
         }
     };
-    for r in readers {
-        let _ = r.join();
-    }
-    let mut out = Vec::new();
-    while let Ok(s) = rx.try_recv() {
-        out.extend_from_slice(&s);
-    }
-    Ok((out, code))
+    wait_readers(readers, Duration::from_millis(500));
+    Ok((collect_output(&rx), code))
 }
 
 // unloadWinDivert выгружает драйвер: после принудительной остановки winws
@@ -246,6 +300,12 @@ pub fn download_with_progress(
     if let Some(a) = app {
         let _ = a.emit("dlProgress", json!({"kind": kind, "got": n_total, "total": asset.size}));
     }
+    // Сброс на диск ДО использования: иначе после обрыва питания файл мог
+    // остаться нулевым/битым, а sha256 перепроверяется только до переименования.
+    if let Err(e) = out.sync_all() {
+        let _ = std::fs::remove_file(dest);
+        return Err(format!("sync {}: {}", dest.display(), e));
+    }
     drop(out);
     if n_total != asset.size as u64 {
         let _ = std::fs::remove_file(dest);
@@ -270,6 +330,27 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 // ---------- zip ----------
 
+// zip_entry_path собирает путь только из ПРОВЕРЕННЫХ компонентов записи.
+// Windows при открытии пути отбрасывает завершающие точки и пробелы у каждого
+// компонента (".. " == "..", ".../x" == "../x"), поэтому проверки ровно на
+// ".." мало: нормализуем компонент так же, как это сделает Windows, и лишь
+// потом присоединяем. Пустой после нормализации компонент ("...") тоже
+// отклоняем: он превращается в "."/".." при открытии.
+fn zip_entry_path(dest: &Path, name: &str) -> Result<PathBuf, String> {
+    let mut out = dest.to_path_buf();
+    for part in name.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        let trimmed = part.trim_end_matches(|c| c == '.' || c == ' ');
+        if trimmed.is_empty() || trimmed == ".." {
+            return Err(format!("архив содержит подозрительный путь: {}", name));
+        }
+        out.push(trimmed);
+    }
+    Ok(out)
+}
+
 fn unzip_bytes(data: &[u8], dest: &Path) -> Result<(), String> {
     let reader = std::io::Cursor::new(data);
     let mut arch = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
@@ -277,15 +358,12 @@ fn unzip_bytes(data: &[u8], dest: &Path) -> Result<(), String> {
         let mut entry = arch.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().replace('\\', "/");
         // Zip Slip: запись архива не должна выходить за пределы dest —
-        // абсолютные пути, буквы дисков и ".." запрещены целиком.
-        if name.is_empty()
-            || name.starts_with('/')
-            || name.contains(':')
-            || name.split('/').any(|part| part == "..")
-        {
+        // абсолютные пути и буквы дисков запрещены целиком, а компоненты
+        // нормализуются в zip_entry_path (там же отсекается "..").
+        if name.is_empty() || name.starts_with('/') || name.contains(':') {
             return Err(format!("архив содержит подозрительный путь: {}", name));
         }
-        let out_path = dest.join(&name);
+        let out_path = zip_entry_path(dest, &name)?;
         if name.ends_with('/') {
             std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
             continue;
@@ -321,12 +399,56 @@ fn unzip_flatten(data: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// replace_dir_from_stage ставит распакованный stage на место dest, не теряя
+// единственную рабочую копию. Прошлый сбой апдейта мог оставить dest
+// отсутствующим, а .old — единственной копией: её нельзя удалять, пока новая
+// версия не встала на место (раньше remove_dir_all(&old) шёл ДО rename).
+fn replace_dir_from_stage(stage: &Path, dest: &Path) -> Result<(), String> {
+    let old = PathBuf::from(format!("{}.old", dest.display()));
+    if dest.exists() {
+        // dest на месте: лежащий .old уже не единственная копия
+        let _ = std::fs::remove_dir_all(&old);
+        if let Err(e) = std::fs::rename(dest, &old) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("Не удалось заменить старую папку: {}", e));
+            }
+        }
+    }
+    match std::fs::rename(stage, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&old);
+            Ok(())
+        }
+        Err(e) => {
+            if old.exists() {
+                if std::fs::rename(&old, dest).is_ok() {
+                    return Err(format!("Не удалось сохранить новую версию (старая на месте): {}", e));
+                }
+                log_add(
+                    "update",
+                    &format!("ОТКАТ ОБНОВЛЕНИЯ УПАЛ: старая версия осталась в {}: {}", old.display(), e),
+                );
+                return Err(format!(
+                    "Не удалось сохранить новую версию, и откат не прошёл — старая версия сохранена в {}: {}",
+                    old.display(),
+                    e
+                ));
+            }
+            Err(format!("Не удалось сохранить новую версию: {}", e))
+        }
+    }
+}
+
 // ---------- zapret ----------
 
 // глушим ядро под обоими именами: winws.exe (≤1.10.x) и winws2.exe (zapret2 в 2.0.0+)
 pub fn kill_winws() {
     let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS_NAME]);
     let _ = run_hidden("taskkill", &["/F", "/IM", paths::WINWS2_NAME]);
+    // контракт кэша (sysinfo): после остановки сбрасываем, иначе UI до 2 с
+    // показывает устаревшее «работает»
+    sysinfo::invalidate_process_cache(paths::WINWS_NAME);
+    sysinfo::invalidate_process_cache(paths::WINWS2_NAME);
 }
 
 pub fn install_zapret(tools: &Path) -> String {
@@ -337,16 +459,28 @@ pub fn install_zapret(tools: &Path) -> String {
         return "❌ Вшитый zapret.zip не найден".into();
     };
     let dest = tools.join("zapret");
+    // Распаковываем в staging и подменяем каталог целиком: при сбое распаковки
+    // рабочая установка не остаётся наполовину снесённой (раньше remove_dir_all
+    // + распаковка прямо в dest оставляли «наполовину установленный» zapret).
+    let stage = PathBuf::from(format!("{}_install", dest.display()));
     unload_win_divert();
-    let _ = std::fs::remove_dir_all(&dest);
-    if let Err(e) = unzip_bytes(blob, &dest) {
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::create_dir_all(&stage);
+    let mut last_err = unzip_bytes(blob, &stage).err();
+    if last_err.is_some() {
         // драйвер мог выгружаться не мгновенно — даём время и пробуем снова
         std::thread::sleep(Duration::from_secs(2));
-        let _ = std::fs::remove_dir_all(&dest);
-        if let Err(e2) = unzip_bytes(blob, &dest) {
-            return format!("❌ Ошибка распаковки: {} — закрой все окна приложения (включая «Проверку») и попробуй снова", e2);
-        }
-        let _ = e;
+        let _ = std::fs::remove_dir_all(&stage);
+        let _ = std::fs::create_dir_all(&stage);
+        last_err = unzip_bytes(blob, &stage).err();
+    }
+    if let Some(e) = last_err {
+        let _ = std::fs::remove_dir_all(&stage);
+        return format!("❌ Ошибка распаковки: {} — закрой все окна приложения (включая «Проверку») и попробуй снова", e);
+    }
+    if let Err(e) = replace_dir_from_stage(&stage, &dest) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return format!("❌ {}", e);
     }
     write_version(tools, "zapret", ZAPRET_EMBEDDED_VERSION);
     format!("✅ Zapret {} установлен в {}", ZAPRET_EMBEDDED_VERSION, dest.display())
@@ -386,9 +520,9 @@ pub fn update_zapret(app: Option<&AppHandle>, tools: &Path) -> String {
     }
     // в архиве может быть как winws.exe (≤1.10.x), так и winws2.exe (zapret2 в 2.0.0+)
     let found = {
-        let f = paths::find_file(&stage, paths::WINWS_NAME, 4);
+        let f = paths::find_file(&stage, paths::WINWS_NAME, paths::ZAPRET_SEARCH_DEPTH);
         if f.as_os_str().is_empty() {
-            paths::find_file(&stage, paths::WINWS2_NAME, 4)
+            paths::find_file(&stage, paths::WINWS2_NAME, paths::ZAPRET_SEARCH_DEPTH)
         } else {
             f
         }
@@ -399,27 +533,11 @@ pub fn update_zapret(app: Option<&AppHandle>, tools: &Path) -> String {
         return "❌ В архиве нет winws.exe/winws2.exe — обновление отменено, старая версия сохранена".into();
     }
     unload_win_divert();
-    let old = PathBuf::from(format!("{}.old", dest.display()));
-    let _ = std::fs::remove_dir_all(&old);
-    if let Err(e) = std::fs::rename(&dest, &old) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_dir_all(&stage);
-            return format!("❌ Не удалось заменить старую папку: {}", e);
-        }
-    }
-    if let Err(e) = std::fs::rename(&stage, &dest) {
-        if std::fs::rename(&old, &dest).is_err() {
-            log_add("update", &format!("ОТКАТ ОБНОВЛЕНИЯ УПАЛ: старая версия осталась в {}: {:?}", old.display(), e));
-            let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_dir_all(&stage);
-            return format!("❌ Не удалось сохранить новую версию, и откат не прошёл — старая версия сохранена в {}: {}", old.display(), e);
-        }
+    if let Err(e) = replace_dir_from_stage(&stage, &dest) {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_dir_all(&stage);
-        return format!("❌ Не удалось сохранить новую версию (старая на месте): {}", e);
+        return format!("❌ {}", e);
     }
-    let _ = std::fs::remove_dir_all(&old);
     let _ = std::fs::remove_file(&tmp);
     write_version(tools, "zapret", &tag);
     format!("✅ Zapret обновлён до {}: {}", tag, dest.display())
@@ -439,7 +557,7 @@ pub fn install_tg_proxy(tools: &Path) -> String {
         return format!("❌ Ошибка создания папки {}: {}", dir.display(), e);
     }
     let dest = dir.join(paths::TG_EXE_NAME);
-    if let Err(e) = std::fs::write(&dest, blob) {
+    if let Err(e) = write_file_atomic(&dest, blob) {
         return format!("❌ Ошибка записи: {}", e);
     }
     let _ = std::fs::remove_file(paths::version_file(tools, "tgproxy")); // версия встроенного exe неизвестна
@@ -474,15 +592,19 @@ pub fn update_tg_proxy(app: Option<&AppHandle>, tools: &Path) -> String {
         return "❌ Скачанный файл не является Windows-исполняемым — обновление отменено".into();
     }
     let old = PathBuf::from(format!("{}.old", dest.display()));
-    let _ = std::fs::remove_file(&old);
-    if let Err(e) = std::fs::rename(&dest, &old) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            let _ = std::fs::remove_file(&tmp);
-            return format!("❌ Не удалось заменить старый файл: {}", e);
+    // .old удаляем только если dest на месте: после упавшего апдейта dest мог
+    // отсутствовать, и .old был единственной рабочей копией.
+    if dest.exists() {
+        let _ = std::fs::remove_file(&old);
+        if let Err(e) = std::fs::rename(&dest, &old) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                let _ = std::fs::remove_file(&tmp);
+                return format!("❌ Не удалось заменить старый файл: {}", e);
+            }
         }
     }
     if let Err(e) = std::fs::rename(&tmp, &dest) {
-        if std::fs::rename(&old, &dest).is_err() {
+        if old.exists() && std::fs::rename(&old, &dest).is_err() {
             log_add("update", &format!("ОТКАТ ОБНОВЛЕНИЯ TG УПАЛ: старый файл остался в {}: {}", old.display(), e));
         }
         let _ = std::fs::remove_file(&tmp);
@@ -553,9 +675,9 @@ pub fn start_strategy(state: &crate::state::AppState, name: &str) -> String {
         return "❌ Стратегия не найдена".into();
     }
     let core = {
-        let f = paths::find_file(&dir, paths::WINWS_NAME, 2);
+        let f = paths::find_file(&dir, paths::WINWS_NAME, paths::ZAPRET_SEARCH_DEPTH);
         if f.as_os_str().is_empty() {
-            paths::find_file(&dir, paths::WINWS2_NAME, 2)
+            paths::find_file(&dir, paths::WINWS2_NAME, paths::ZAPRET_SEARCH_DEPTH)
         } else {
             f
         }
@@ -573,10 +695,13 @@ pub fn start_strategy(state: &crate::state::AppState, name: &str) -> String {
         std::thread::sleep(Duration::from_millis(400));
     }
     use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new("cmd");
+    // .bat запускаем напрямую: std сам оборачивает его в cmd /c и корректно
+    // кавычкует/экранирует (Rust 1.77+), поэтому имя вида "a&b.bat" не
+    // разбивается на две команды, а "a>b.bat" не перенаправляет вывод.
+    let mut cmd = std::process::Command::new(&bat);
     // NO_UPDATE_CHECK: встроенная проверка обновлений Flowseal (2.0.0+) иначе
     // открывает браузер при выходе новой версии
-    cmd.args(["/c", &bat.display().to_string()]).current_dir(&dir).env("NO_UPDATE_CHECK", "1").creation_flags(0x08000000);
+    cmd.current_dir(&dir).env("NO_UPDATE_CHECK", "1").creation_flags(0x08000000);
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     log_add("zapret", &format!("запуск стратегии: {}", name));
     let mut child = match cmd.spawn() {
@@ -596,6 +721,9 @@ pub fn start_strategy(state: &crate::state::AppState, name: &str) -> String {
         std::thread::sleep(Duration::from_millis(500));
         if sysinfo::winws_any_running() {
             save_selected_strategy(&tools, name);
+            // кэш статуса мог помнить «не запущен» — сбрасываем после старта
+            sysinfo::invalidate_process_cache(paths::WINWS_NAME);
+            sysinfo::invalidate_process_cache(paths::WINWS2_NAME);
             return format!("✅ Запущено: {}", name);
         }
     }
@@ -727,31 +855,75 @@ pub(crate) fn blob_matches(path: &Path, blob: &[u8]) -> bool {
     }
 }
 
+// relay_image_name_ok: образ процесса принадлежит нашему приложению/релею.
+// Пустое имя (образ прочитать не удалось) НЕ считается своим: доверие pid без
+// проверки приводило к убийству постороннего процесса при переиспользовании pid.
+fn relay_image_name_ok(image: &str) -> bool {
+    let base = Path::new(image)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if base.is_empty() {
+        return false;
+    }
+    if let Ok(self_exe) = std::env::current_exe() {
+        if let Some(sb) = self_exe.file_name() {
+            if base == sb.to_string_lossy().to_lowercase() {
+                return true;
+            }
+        }
+    }
+    base == "sentor.exe" || base == "sentor_new.exe" || base == "sentor_relay.exe"
+}
+
 // relayProcessAlive дополнительно проверяет имя образа: stats-файл мог
 // остаться от старого релея, а его pid — достаться другому процессу.
 pub fn relay_process_alive(pid: i32) -> bool {
     if !process_alive_pid(pid) {
         return false;
     }
-    let Ok(self_exe) = std::env::current_exe() else {
-        return true;
+    relay_image_name_ok(&process_image_path(pid as u32))
+}
+
+// terminate_relay_pid: проверить образ и убить, держа ОДИН хэндл процесса.
+// Пока хэндл открыт, pid не может быть переиспользован другим процессом,
+// поэтому гонки «проверили образ → taskkill /PID» нет.
+fn terminate_relay_pid(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
-    let image = process_image_path(pid as u32);
-    if image.is_empty() {
-        return true; // не смогли прочитать образ — доверяем pid
+    if pid == 0 {
+        return false;
     }
-    let base = Path::new(&image)
-        .file_name()
-        .map(|f| f.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let self_base = self_exe
-        .file_name()
-        .map(|f| f.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if base == self_base {
-        return true;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let rc = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        let image = if rc != 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let ok = relay_image_name_ok(&image) && TerminateProcess(h, 1) != 0;
+        CloseHandle(h);
+        ok
     }
-    base == "sentor.exe" || base == "sentor_new.exe" || base == "sentor_relay.exe"
+}
+
+// Копия релея актуальна, только если её время не старше исходника. Неизвестное
+// время (None) НЕ считается «свежим»: иначе None >= None давало true и
+// устаревшая копия релея оставалась навсегда.
+fn modified_at_least(dst: Option<std::time::SystemTime>, src: Option<std::time::SystemTime>) -> bool {
+    match (dst, src) {
+        (Some(d), Some(s)) => d >= s,
+        _ => false,
+    }
 }
 
 // prepareRelayExe — релей из копии: работающий релей не держит основной exe.
@@ -784,7 +956,9 @@ pub fn prepare_relay_exe(tools: &Path) -> Result<PathBuf, String> {
     }
     let src_info = std::fs::metadata(&src).map_err(|e| e.to_string())?;
     if let Ok(dst_info) = std::fs::metadata(&dst) {
-        if dst_info.len() == src_info.len() && dst_info.modified().ok() >= src_info.modified().ok() {
+        if dst_info.len() == src_info.len()
+            && modified_at_least(dst_info.modified().ok(), src_info.modified().ok())
+        {
             return Ok(dst);
         }
     }
@@ -902,8 +1076,9 @@ pub fn kill_relay(tools: &Path) {
     let path = paths::relay_stats_path(tools);
     if let Ok(data) = std::fs::read(&path) {
         if let Ok(s) = serde_json::from_slice::<RelayStats>(&data) {
-            if relay_process_alive(s.pid) {
-                let _ = run_hidden("taskkill", &["/F", "/PID", &s.pid.to_string()]);
+            if s.pid > 0 {
+                // проверка образа и kill по одному хэндлу (без TOCTOU с taskkill)
+                let _ = terminate_relay_pid(s.pid as u32);
             }
         }
     }
@@ -1177,7 +1352,8 @@ pub fn ensure_warp_helper(tools: &Path) -> Result<(), String> {
         Err(_) => true,
     };
     if need_write {
-        std::fs::write(&exe_path, blob).map_err(|e| format!("запись {}: {}", exe_path.display(), e))?;
+        write_file_atomic(&exe_path, blob)
+            .map_err(|e| format!("запись {}: {}", exe_path.display(), e))?;
     }
     Ok(())
 }
@@ -1202,7 +1378,7 @@ pub fn vpn_install_core(tools: &Path, core: &str) -> String {
         Err(_) => true,
     };
     if need_write {
-        if let Err(e) = std::fs::write(&exe_path, blob) {
+        if let Err(e) = write_file_atomic(&exe_path, blob) {
             return format!("❌ {}", e);
         }
     }
@@ -1219,11 +1395,111 @@ pub fn vpn_install_core(tools: &Path, core: &str) -> String {
             Err(_) => true,
         };
         if need_dll {
-            if let Err(e) = std::fs::write(&dll, dll_blob) {
+            if let Err(e) = write_file_atomic(&dll, dll_blob) {
                 return format!("❌ wintun.dll: {}", e);
             }
         }
     }
     write_version(tools, &format!("vpncore_{}", core), "embedded");
     format!("✅ Ядро {} установлено ({} МБ)", core, blob.len() / 1024 / 1024)
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_dir(tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "sentor_tools_{}_{}_{}",
+            tag,
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut cursor);
+            for (name, data) in entries {
+                w.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                w.write_all(data).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    // Windows при открытии пути отбрасывает завершающие точки/пробелы компонентов:
+    // ".. " и "..." схлопываются в "..", поэтому проверки ровно на ".." мало.
+    #[test]
+    fn zip_entry_path_normalizes_like_windows() {
+        let dest = std::env::temp_dir().join("sentor_zip_dest");
+        assert_eq!(zip_entry_path(&dest, "a/b.txt").unwrap(), dest.join("a").join("b.txt"));
+        assert_eq!(
+            zip_entry_path(&dest, "dir./file.txt").unwrap(),
+            dest.join("dir").join("file.txt")
+        );
+        for bad in ["../evil.txt", ".. /evil.txt", ".../evil.txt", "a/.. /evil", "a/.../evil", ".."] {
+            assert!(zip_entry_path(&dest, bad).is_err(), "должен отклонить {}", bad);
+        }
+    }
+
+    #[test]
+    fn unzip_bytes_rejects_traversal_entry() {
+        let dir = test_dir("zip_traversal");
+        let dest = dir.join("extract");
+        std::fs::create_dir_all(&dest).unwrap();
+        let data = build_zip(&[(".. /evil.txt", &b"pwned"[..])]);
+        assert!(unzip_bytes(&data, &dest).is_err());
+        assert!(!dir.join("evil.txt").exists(), "файл не должен появиться вне dest");
+        assert!(!dest.join("evil.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unzip_bytes_extracts_normal_archive() {
+        let dir = test_dir("zip_ok");
+        let dest = dir.join("extract");
+        let data = build_zip(&[("bin/winws.exe", &b"MZ"[..]), ("notes/readme.txt", &b"hi"[..])]);
+        unzip_bytes(&data, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("bin").join("winws.exe")).unwrap(), b"MZ".to_vec());
+        assert_eq!(std::fs::read(dest.join("notes").join("readme.txt")).unwrap(), b"hi".to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modified_at_least_requires_known_times() {
+        let now = std::time::SystemTime::now();
+        let older = now - Duration::from_secs(10);
+        assert!(modified_at_least(Some(now), Some(older)));
+        assert!(!modified_at_least(Some(older), Some(now)));
+        // неизвестное время не считается «свежим» (раньше None >= None == true)
+        assert!(!modified_at_least(None, None));
+        assert!(!modified_at_least(Some(now), None));
+        assert!(!modified_at_least(None, Some(now)));
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_and_leaves_no_tmp() {
+        let dir = test_dir("atomic");
+        let p = dir.join("x.exe");
+        std::fs::write(&p, b"old").unwrap();
+        write_file_atomic(&p, b"new-bytes").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new-bytes".to_vec());
+        assert!(!PathBuf::from(format!("{}.tmp", p.display())).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_hidden_code_captures_output_and_code() {
+        let (out, code) = run_hidden_code("cmd", &["/c", "echo hello"]).unwrap();
+        assert!(String::from_utf8_lossy(&out).to_lowercase().contains("hello"));
+        assert_eq!(code, Some(0));
+    }
 }

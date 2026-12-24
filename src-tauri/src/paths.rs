@@ -7,6 +7,10 @@ pub const DEFAULT_TOOLS_DIR: &str = "D:\\NetTools";
 pub const WINWS_NAME: &str = "winws.exe";
 // zapret2 (Flowseal 2.0.0+) называет бинарник иначе
 pub const WINWS2_NAME: &str = "winws2.exe";
+// Глубина поиска ядра zapret. Один предел для zapret_dir и для запуска
+// стратегии: иначе zapret_dir находил winws глубже, а start_strategy его уже
+// нет — и стратегия не запускалась с сообщением «антивирус удалил».
+pub const ZAPRET_SEARCH_DEPTH: i32 = 4;
 pub const TG_EXE_NAME: &str = "TgWsProxy_windows.exe";
 // WARP-ядро (amneziawg-go, вынесенный в процесс): живёт в
 // tools\vpn\core рядом с wintun.dll
@@ -36,7 +40,18 @@ pub fn find_tools_dir() -> PathBuf {
             return d;
         }
     }
-    std::env::temp_dir().join("NetTools")
+    // Последнее средство: временный каталог. Его тоже создаём и проверяем на
+    // запись, иначе все последующие записи молча падали бы (и путь с
+    // кириллицей ломал сторонние утилиты).
+    let tmp = std::env::temp_dir().join("NetTools");
+    if std::fs::create_dir_all(&tmp).is_ok() {
+        let probe = tmp.join(".write_test");
+        if std::fs::File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return tmp;
+        }
+    }
+    tmp
 }
 
 pub fn traffic_file(tools: &Path) -> PathBuf {
@@ -171,6 +186,9 @@ pub fn valid_strategy_name(dir: &Path, name: &str) -> bool {
         || t.contains(':')
         || t.contains("..")
         || t.chars().any(|c| c == '"' || c.is_control())
+        // метасимволы cmd: имя уходит в команду запуска .bat (checker.rs всё
+        // ещё строит `cmd /c <путь>`), и "a&b.bat" разбивалось на две команды
+        || t.chars().any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!'))
         || !t.to_lowercase().ends_with(".bat")
     {
         return false;
@@ -255,9 +273,9 @@ pub fn zapret_dir(tools: &Path) -> (PathBuf, bool) {
 fn zapret_dir_uncached(tools: &Path) -> (PathBuf, bool) {
     let root = tools.join("zapret");
     // валидно любое ядро: winws.exe (≤1.10.x) или winws2.exe (zapret2 в 2.0.0+)
-    let mut winws = find_file(&root, WINWS_NAME, 4);
+    let mut winws = find_file(&root, WINWS_NAME, ZAPRET_SEARCH_DEPTH);
     if winws.as_os_str().is_empty() {
-        winws = find_file(&root, WINWS2_NAME, 4);
+        winws = find_file(&root, WINWS2_NAME, ZAPRET_SEARCH_DEPTH);
     }
     if winws.as_os_str().is_empty() {
         return (root, false);
@@ -300,4 +318,38 @@ pub fn read_version(tools: &Path, name: &str) -> String {
     std::fs::read_to_string(version_file(tools, name))
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Имя уходит в команду запуска .bat: метасимволы cmd запрещены, обычные
+    // имена (в т.ч. с пробелами и скобками) по-прежнему принимаются.
+    #[test]
+    fn strategy_name_rejects_cmd_metacharacters() {
+        let dir = std::env::temp_dir().join(format!("sentor_paths_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // эти символы допустимы в имени файла Windows: файл реально создаём,
+        // чтобы отказ шёл именно из-за метасимвола, а не из-за canonicalize
+        for n in ["a&b.bat", "a^b.bat", "a%b.bat", "a!b.bat"] {
+            std::fs::write(dir.join(n), b"@echo off").unwrap();
+            assert!(!valid_strategy_name(&dir, n), "должно отклоняться: {}", n);
+        }
+        // < > | в имени файла Windows запрещены: проверяем, что не принимаются
+        for n in ["a<b.bat", "a>b.bat", "a|b.bat"] {
+            assert!(!valid_strategy_name(&dir, n), "должно отклоняться: {}", n);
+        }
+
+        for n in ["general.bat", "general (FAKE).bat"] {
+            std::fs::write(dir.join(n), b"@echo off").unwrap();
+            assert!(valid_strategy_name(&dir, n), "должно приниматься: {}", n);
+        }
+        assert!(!valid_strategy_name(&dir, "..\\general.bat"));
+        assert!(!valid_strategy_name(&dir, "missing.bat"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

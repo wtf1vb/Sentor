@@ -80,7 +80,9 @@ fn save_last(tools: &Path) {
             "results": c.results.clone(),
         })
     };
-    let _ = std::fs::write(last_check_path(tools), snap.to_string());
+    // атомарно (tmp + rename): обрыв/крах посреди записи раньше оставлял битый
+    // JSON, и maybe_load_last молча терял всю историю проверки
+    let _ = crate::store::atomic_write_json(&last_check_path(tools), &snap);
 }
 
 // ленивая загрузка при первом открытии окна: past-run результаты показываются
@@ -163,7 +165,18 @@ pub fn checker_start(tools: &Path, auto_select: bool, only_failed: bool) -> Stri
         flag
     };
     let tools_owned = tools.to_path_buf();
-    std::thread::spawn(move || run_strategy_tests(&tools_owned, flag));
+    // Builder::spawn вместо thread::spawn: при исчерпании потоков spawn паникует,
+    // а c.running остался бы true навсегда («проверка уже идёт» до перезапуска)
+    if std::thread::Builder::new()
+        .name("strategy-checker".into())
+        .spawn(move || run_strategy_tests(&tools_owned, flag))
+        .is_err()
+    {
+        let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
+        c.running = false;
+        c.stop = None;
+        return "❌ Не удалось запустить поток проверки".to_string();
+    }
     "ok".to_string()
 }
 
@@ -183,39 +196,54 @@ pub fn checker_stop() -> String {
 
 // stopCheckerForClose — синхронная уборка при закрытии окна проверки.
 pub fn stop_checker_for_close(tools: &Path) {
-    let (running, restore, prev) = {
+    let (running, prev) = {
         let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
-        // Читаем restore/prev ДО затирания: restore=false нужен, чтобы поток
-        // проверки сам ничего не восстанавливал (иначе — двойной рестарт
-        // профиля), а восстановление делает этот обработчик после taskkill.
-        // Раньше restore читался уже затёртым → восстановление было мертво.
-        let (running, restore, prev) = (c.running, c.restore, c.prev.clone());
-        c.restore = false;
+        let (running, prev) = (c.running, c.prev.clone());
         c.auto = false;
         if let Some(f) = c.stop.take() {
             f.store(true, Ordering::Relaxed);
         }
-        (running, restore, prev)
+        (running, prev)
     };
     if !running {
         return;
     }
     crate::tools::kill_winws();
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let still_running = loop {
         let still = CHECKER.lock().unwrap_or_else(|e| e.into_inner()).running;
         if !still || Instant::now() > deadline {
-            break;
+            break still;
         }
         std::thread::sleep(Duration::from_millis(100));
+    };
+    if still_running {
+        // Поток проверки ещё жив (например, висит в пробе). Сами профиль НЕ
+        // восстанавливаем: проснувшийся поток в своих stop-ветках вызовет
+        // kill_winws, и поднятый нами профиль был бы убит. Флаг restore
+        // оставляем потоку — его finish_stopped восстановит профиль.
+        clog("ℹ️ Проверка ещё завершается — профиль восстановит её поток");
+        return;
+    }
+    // Поток завершился. Если он уже восстановил профиль (restore забран в
+    // restore_previous) или применил авто-выбор — повторно не запускаем.
+    let restore = {
+        let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut c.restore)
+    };
+    if !restore {
+        return;
     }
     crate::tools::kill_winws();
-    if !restore || prev.is_empty() {
+    if prev.is_empty() {
+        clog("ℹ️ Прежний профиль не выбран — winws оставлен остановленным");
         return;
     }
     let (dir, ok) = paths::zapret_dir(tools);
     if ok {
-        apply_strategy(tools, &dir, &prev);
+        clog(&apply_strategy(tools, &dir, &prev));
+    } else {
+        clog("⚠️ Zapret не найден — прежний профиль не восстановлен");
     }
 }
 
@@ -324,8 +352,14 @@ fn http_latency(url: &str, timeout: Duration) -> Result<i64, String> {
         .map_err(|e| e.to_string())?;
     let t0 = Instant::now();
     let resp = client.get(url).send().map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
     let mut sink = Vec::new();
     let _ = resp.take(4096).read_to_end(&mut sink);
+    // Заглушка/captive portal/страница ошибки (4xx/5xx) — не успешная проба
+    // YouTube: раньше любой ответ считался рабочим.
+    if status >= 400 {
+        return Err(format!("HTTP {}", status));
+    }
     Ok(t0.elapsed().as_millis() as i64)
 }
 
@@ -336,11 +370,14 @@ fn pinned_tls_client(version: &'static rustls::SupportedProtocolVersion, timeout
     // провайдер выбираем ЯВНО: в сборке могут оказаться и ring (от reqwest),
     // и aws-lc-rs — без выбора builder паникует прямо в потоке пробы, поток
     // молча умирает, и стратегия помечается мёртвой
-    let config = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+    let Ok(cfg) = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
         .with_protocol_versions(&[version])
-        .expect("ring поддерживает TLS 1.2/1.3")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    else {
+        // без паники: неподдерживаемая версия/отказ провайдера = проба просто
+        // не запускается (флаги останутся false), а не убивает поток
+        return None;
+    };
+    let config = cfg.with_root_certificates(roots).with_no_client_auth();
     let mut b = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout)
@@ -375,6 +412,13 @@ impl Default for HostProbe {
     fn default() -> Self {
         HostProbe { http1: false, tls12: false, tls13: false, ms: -1 }
     }
+}
+
+// probe_err_summary — короткая причина для лога проверки: до ?/# и не длиннее
+// 160 СИМВОЛОВ (раньше резали по байтам и паниковали на кириллице/эмодзи).
+fn probe_err_summary(last_err: &str) -> String {
+    let cut = last_err.find(['?', '#']).unwrap_or(last_err.len());
+    last_err[..cut].chars().take(160).collect()
 }
 
 // probeHost проверяет хост в трёх режимах — HTTP/1.1, строго TLS 1.2, строго
@@ -419,14 +463,9 @@ fn probe_host(url: &str, timeout: Duration) -> HostProbe {
         }
     }
     if !(out.http1 || out.tls12 || out.tls13) && !last_err.is_empty() {
-        // все пробы мертвы — покажем причину в логе проверки (DNS/таймаут/сброс)
-        let mut s = last_err.as_str();
-        if let Some(i) = s.find(['?', '#']) {
-            s = &s[..i];
-        }
-        if s.len() > 160 {
-            s = &s[..160];
-        }
+        // Режем по РУНАМ: срез по байтовому индексу паниковал на кириллице/эмодзи
+        // в тексте ошибки и убивал поток пробы.
+        let s = probe_err_summary(&last_err);
         clog(&format!("   🧪 {}: все пробы упали — {}", url, s));
     }
     out
@@ -439,10 +478,12 @@ fn tls_mark(http1: bool, t12: bool, t13: bool) -> String {
 }
 
 // restorePrevious возвращает профиль, выбранный до проверки.
+// Флаг restore ЗАБИРАЕТСЯ: повторный вызов (например, из Finish::drop после
+// паники потока) не должен перезапускать профиль дважды.
 fn restore_previous(tools: &Path) {
     let (restore, prev) = {
-        let c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
-        (c.restore, c.prev.clone())
+        let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut c.restore), c.prev.clone())
     };
     if !restore {
         return;
@@ -530,19 +571,36 @@ struct ProbeRes {
 // runStrategyTests — проверка всех стратегий по очереди.
 fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
     // Go: defer { running=false, done=true } — Drop-гард на все выходы;
-    // заодно сохраняет итоги последней проверки на диск (в т.ч. после «Стоп»)
-    struct Finish(std::path::PathBuf);
+    // заодно сохраняет итоги последней проверки на диск (в т.ч. после «Стоп»).
+    // restore_on_drop: после того как winws погашен, паника потока (или spawn)
+    // не должна оставить пользователя без профиля. restore_previous
+    // идемпотентен (забирает флаг), поэтому в обычном завершении это no-op.
+    struct Finish {
+        tools: std::path::PathBuf,
+        restore_on_drop: bool,
+    }
     impl Drop for Finish {
         fn drop(&mut self) {
+            if self.restore_on_drop {
+                // catch_unwind: паника внутри Drop при уже идущем unwind
+                // привела бы к abort всего процесса
+                let tools = self.tools.clone();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    restore_previous(&tools)
+                }));
+            }
             {
                 let mut c = CHECKER.lock().unwrap_or_else(|e| e.into_inner());
                 c.running = false;
                 c.done = true;
             }
-            save_last(&self.0);
+            save_last(&self.tools);
         }
     }
-    let _finish = Finish(tools.to_path_buf());
+    let mut finish = Finish {
+        tools: tools.to_path_buf(),
+        restore_on_drop: false,
+    };
 
     let (dir, ok) = paths::zapret_dir(tools);
     if !ok {
@@ -568,6 +626,8 @@ fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
     };
     clog("🛑 Останавливаю winws перед проверкой…");
     crate::tools::kill_winws();
+    // winws погашен: с этого момента паника потока не должна оставить без профиля
+    finish.restore_on_drop = true;
     if sleep_or_stop(Duration::from_millis(600), &flag) {
         finish_stopped(tools);
         return;
@@ -762,11 +822,34 @@ fn run_strategy_tests(tools: &Path, flag: Arc<AtomicBool>) {
             clog(&format!("🏆 Автовыбор лучшего профиля: {} — суммарный пинг YT+API+GW {} мс", best, best_score));
             let (d, ok) = paths::zapret_dir(tools);
             if ok {
+                // автовыбор важнее прежнего профиля: гасим флаг, иначе
+                // Finish::drop после паники вернул бы старый профиль поверх лучшего
+                CHECKER.lock().unwrap_or_else(|e| e.into_inner()).restore = false;
                 clog(&apply_strategy(tools, &d, &best));
                 return;
             }
         }
     }
     restore_previous(tools);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_err_summary_non_ascii_does_not_panic() {
+        // длинная не-ASCII строка: раньше &s[..160] паниковал на границе символа
+        let long = "ошибка соединения 🚫 ".repeat(40);
+        let s = probe_err_summary(&long);
+        assert!(s.chars().count() <= 160);
+        assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn probe_err_summary_cuts_query() {
+        assert_eq!(probe_err_summary("https://x.y/?a=1"), "https://x.y/");
+        assert_eq!(probe_err_summary("short"), "short");
+    }
 }
 

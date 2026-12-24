@@ -23,12 +23,18 @@ pub fn vpn_extra(p: &VpnProxy, key: &str, def: &str) -> String {
 
 pub fn spoof_fingerprint(ua: &str) -> String {
     let l = ua.to_lowercase();
+    // Порядок важен: любой Chrome/Edge UA содержит «Safari/537.36», поэтому
+    // проверка safari обязана идти ПОСЛЕ edge (иначе отпечаток не совпадал с
+    // заявленным UA и маскировка ломалась). Современный Edge = «Edg/…».
     if l.contains("firefox") {
         "firefox".into()
+    } else if l.contains("edg") {
+        "edge".into()
+    } else if l.contains("chrome") || l.contains("crios") {
+        // Chrome проверяем ДО safari: его UA тоже содержит «Safari/537.36»
+        "chrome".into()
     } else if l.contains("safari") || l.contains("iphone") || l.contains("ipad") || l.contains("ios") {
         "safari".into()
-    } else if l.contains("edge") {
-        "edge".into()
     } else {
         "chrome".into()
     }
@@ -144,6 +150,12 @@ pub fn vpn_outbound(p: &VpnProxy, spoof_ua: &str) -> Result<Value, String> {
     o.insert("tag".into(), json!("proxy"));
     o.insert("server".into(), json!(p.host));
     o.insert("server_port".into(), json!(p.port));
+    // транспорт нужен и здесь (flow), и ниже (transport) — считаем один раз
+    let mut nt = vpn_extra(p, "type", &vpn_extra(p, "net", "tcp")).to_lowercase();
+    // Xray 25+ называет TCP-транспорт «raw» — для sing-box это обычный tcp
+    if nt == "raw" {
+        nt = "tcp".into();
+    }
     match p.proto.as_str() {
         "vless" => {
             if cred.is_empty() {
@@ -151,8 +163,11 @@ pub fn vpn_outbound(p: &VpnProxy, spoof_ua: &str) -> Result<Value, String> {
             }
             o.insert("type".into(), json!("vless"));
             o.insert("uuid".into(), json!(cred));
+            // flow (xtls-rprx-vision) допустим только на голом tcp: с ws/
+            // xhttp/grpc sing-box отвечает «unsupported flow» и ядро не
+            // стартует. Xray-путь проверяет это так же.
             let f = vpn_extra(p, "flow", "");
-            if !f.is_empty() {
+            if !f.is_empty() && nt == "tcp" {
                 o.insert("flow".into(), json!(f));
             }
         }
@@ -184,6 +199,11 @@ pub fn vpn_outbound(p: &VpnProxy, spoof_ua: &str) -> Result<Value, String> {
             o.insert("password".into(), json!(cred));
         }
         "hysteria2" => {
+            // как у остальных протоколов: пустой пароль — ошибка генерации,
+            // а не невнятный отказ ядра при старте
+            if cred.is_empty() {
+                return Err("в hysteria2-ссылке нет пароля".into());
+            }
             o.insert("type".into(), json!("hysteria2"));
             o.insert("password".into(), json!(cred));
             let op = vpn_extra(p, "obfs-password", "");
@@ -204,7 +224,6 @@ pub fn vpn_outbound(p: &VpnProxy, spoof_ua: &str) -> Result<Value, String> {
     if let Some(t) = vpn_tls_obj(p, spoof_ua) {
         o.insert("tls".into(), t);
     }
-    let nt = vpn_extra(p, "type", &vpn_extra(p, "net", "tcp")).to_lowercase();
     match nt.as_str() {
         "ws" => {
             let mut t = Map::new();
@@ -343,9 +362,10 @@ pub fn write_vpn_config(
             json!({"clash_api": {"external_controller": format!("127.0.0.1:{}", api_port)}}),
         );
     }
-    let data = serde_json::to_string_pretty(&Value::Object(cfg)).map_err(|e| e.to_string())?;
     let _ = std::fs::create_dir_all(crate::paths::vpn_dir(tools));
-    std::fs::write(cfg_path, data.as_bytes()).map_err(|e| e.to_string())
+    // атомарная запись (как у xray-конфигов): при сбое/нехватке места не
+    // остаётся обрезанного JSON, из-за которого ядро не запустится
+    store::atomic_write_json(cfg_path, &Value::Object(cfg))
 }
 
 // coreForKey — каким ядром работать с этим ключом: xhttp есть только
@@ -449,6 +469,41 @@ mod tests {
         assert_eq!(vpn_singbox_fingerprint("unsafe"), "");
         assert_eq!(vpn_singbox_fingerprint("  randomized "), "randomized");
     }
+
+    #[test]
+    fn spoof_fingerprint_matches_ua() {
+        // Chrome UA содержит Safari/537.36, Edge UA — ещё и Edg/: отпечаток
+        // обязан соответствовать заявленному браузеру (маскировка)
+        let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+        let edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0";
+        assert_eq!(spoof_fingerprint(chrome), "chrome");
+        assert_eq!(spoof_fingerprint(edge), "edge");
+        assert_eq!(spoof_fingerprint("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"), "safari");
+        assert_eq!(spoof_fingerprint("Mozilla/5.0 Firefox/121.0"), "firefox");
+    }
+
+    #[test]
+    fn vless_flow_only_on_tcp() {
+        // с ws flow недопустим: sing-box отвечает «unsupported flow»
+        let ws = proxy("vless", serde_json::json!({"cred": "u", "flow": "xtls-rprx-vision", "type": "ws"}));
+        assert!(vpn_outbound(&ws, "").unwrap().get("flow").is_none());
+        let tcp = proxy("vless", serde_json::json!({"cred": "u", "flow": "xtls-rprx-vision"}));
+        assert_eq!(vpn_outbound(&tcp, "").unwrap()["flow"], "xtls-rprx-vision");
+        // Xray-транспорт «raw» — это tcp: flow сохраняется, транспорт не добавляется
+        let raw = proxy("vless", serde_json::json!({"cred": "u", "flow": "xtls-rprx-vision", "type": "raw"}));
+        let sb = vpn_outbound(&raw, "").unwrap();
+        assert_eq!(sb["flow"], "xtls-rprx-vision");
+        assert!(sb.get("transport").is_none());
+        let xr = xray_outbound(&raw, "").unwrap();
+        assert_eq!(xr["streamSettings"]["network"], "tcp");
+        assert_eq!(xr["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision");
+    }
+
+    #[test]
+    fn hysteria2_without_password_is_error() {
+        let h = proxy("hysteria2", serde_json::json!({}));
+        assert!(vpn_outbound(&h, "").is_err());
+    }
 }
 
 // ---------- Xray (XHTTP и прочие Xray-транспорты) ----------
@@ -459,6 +514,10 @@ pub fn xray_outbound(p: &VpnProxy, spoof_ua: &str) -> Result<Value, String> {
     let mut net = vpn_extra(p, "type", &vpn_extra(p, "net", "tcp")).to_lowercase();
     if net == "splithttp" {
         net = "xhttp".into();
+    }
+    // Xray 25+ называет TCP-транспорт «raw» — Xray принимает «tcp»
+    if net == "raw" {
+        net = "tcp".into();
     }
     let mut sec = vpn_extra(p, "security", "");
     // TLS по умолчанию — только трояну; ss без явного security — голый ss
@@ -719,9 +778,10 @@ pub fn write_chain_tun_config(
         }
         log_add("route", &format!("правила: {}", rr.route_summary()));
     }
-    let data = serde_json::to_string_pretty(&Value::Object(cfg)).map_err(|e| e.to_string())?;
     let _ = std::fs::create_dir_all(crate::paths::vpn_dir(tools));
-    std::fs::write(cfg_path, data.as_bytes()).map_err(|e| e.to_string())
+    // атомарная запись (как у xray-конфигов): при сбое/нехватке места не
+    // остаётся обрезанного JSON, из-за которого ядро не запустится
+    store::atomic_write_json(cfg_path, &Value::Object(cfg))
 }
 
 #[cfg(test)]

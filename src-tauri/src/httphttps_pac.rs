@@ -1,16 +1,51 @@
 //! A per-user WinINET PAC lease. Never replace a user's configured proxy.
 use super::{directory, Child, Command, CommandExt, Deserialize, Serialize, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Networking::WinInet::*;
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject, INFINITE};
 
 pub(super) static LOCK: Mutex<()> = Mutex::new(());
 const FILE: &str = "active-pac.json";
+
+// Межпроцессная блокировка: LOCK действует только внутри процесса, а запись
+// active-pac.json и восстановление PAC идут ещё и из стража/второго экземпляра.
+struct IpcLock(HANDLE);
+
+impl IpcLock {
+    fn acquire() -> Self {
+        let name: Vec<u16> = "Local\\Sentor-Https-Pac-V1\0".encode_utf16().collect();
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if !handle.is_null() {
+                WaitForSingleObject(handle, INFINITE);
+            }
+            Self(handle)
+        }
+    }
+}
+
+impl Drop for IpcLock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Record {
     url: String,
     old_flags: u32,
     old_url: String,
+    // pid владельца аренды: второй экземпляр не должен восстанавливать PAC
+    // работающего первого; старые записи без поля считаются чужими (0)
+    #[serde(default)]
+    pid: u32,
 }
 
 pub(super) struct Lease {
@@ -78,20 +113,37 @@ fn free(flags: u32, url: &str) -> bool {
     flags == PROXY_TYPE_DIRECT && (url.is_empty() || url == crate::sysproxy::LEGACY_BYEDPI_PAC_URL)
 }
 
+// Чужой ручной прокси или чужой PAC пользователя. Свой собственный адрес аренды
+// в AutoConfigURL (он там неизбежно появляется после установки) чужим не считается.
+fn foreign_proxy_or_pac(proxy_enabled: bool, autoconfig: &str, own_url: &str) -> bool {
+    proxy_enabled || (!autoconfig.is_empty() && !autoconfig.eq_ignore_ascii_case(own_url))
+}
+
+// Сбой чтения реестра считаем «занято/неизвестно»: нельзя затирать чужой
+// ручной прокси или PAC из-за разовой ошибки.
+fn manual_proxy_or_pac() -> Result<bool, String> {
+    Ok(crate::sysproxy::read_system_proxy_result()?.0
+        || !crate::sysproxy::read_autoconfig_result()?.is_empty())
+}
+
 impl Lease {
     pub(super) fn acquire(url: String) -> Result<Option<Self>, String> {
         let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ipc = IpcLock::acquire();
         if !valid(&url) { return Err("Некорректный адрес автонастройки HTTPS".into()); }
         let (old_flags, old_url) = current()?;
-        if !free(old_flags, &old_url) || crate::sysproxy::read_system_proxy().0
-            || !crate::sysproxy::read_autoconfig().is_empty() { return Ok(None); }
-        let record = Record { url: url.clone(), old_flags, old_url };
+        if !free(old_flags, &old_url) || manual_proxy_or_pac().unwrap_or(true) { return Ok(None); }
+        let record = Record { url: url.clone(), old_flags, old_url, pid: std::process::id() };
         // Guard is outside the engine Job and restores only this unique URL.
         let mut guard = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .args(["--https-pac-guard", &url])
             .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().map_err(|e| format!("Не удалось запустить восстановление прокси: {e}"))?;
         if let Err(error) = crate::store::atomic_write_json(&directory().join(FILE), &record) {
+            // Межпроцессный мьютекс отпускаем ДО ожидания стража: при закрытии
+            // stdin страж сам заходит в recover и ждёт этот же мьютекс.
+            drop(_lock);
+            drop(_ipc);
             guard.stdin.take();
             let _ = guard.wait();
             return Err(error);
@@ -99,21 +151,43 @@ impl Lease {
         let mut lease = Self { url, guard };
         // Do not overwrite settings changed by the user while the guard started.
         if !matches!(current(), Ok((flags, ref pac)) if flags == old_flags && pac == &record.old_url)
-            || crate::sysproxy::read_system_proxy().0 || !crate::sysproxy::read_autoconfig().is_empty() {
+            || manual_proxy_or_pac().unwrap_or(true) {
             drop(_lock);
+            // IpcLock тоже ДО drop(lease): иначе Lease::drop будет ждать страж,
+            // а страж — этот мьютекс в recover (взаимная блокировка).
+            drop(_ipc);
             return Ok(None);
         }
         let result = set(old_flags | PROXY_TYPE_AUTO_PROXY_URL, &lease.url);
         drop(_lock);
-        result?;
-        if !lease.active()? { return Err("Windows не применила автонастройку HTTPS".into()); }
-        Ok(Some(lease))
+        if let Err(error) = result {
+            drop(_ipc);
+            return Err(error);
+        }
+        match lease.active() {
+            Ok(true) => Ok(Some(lease)),
+            Ok(false) => {
+                drop(_ipc);
+                Err("Windows не применила автонастройку HTTPS".into())
+            }
+            Err(error) => {
+                drop(_ipc);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn active(&mut self) -> Result<bool, String> {
         let (flags, url) = current()?;
+        // Err чтения реестра не означает «PAC снят»: пусть вызывающий решит по повторам.
+        // Наш собственный адрес аренды в AutoConfigURL ручным PAC не считается.
+        let proxy_enabled = crate::sysproxy::read_system_proxy_result()?.0;
+        let autoconfig = crate::sysproxy::read_autoconfig_result()?;
+        if foreign_proxy_or_pac(proxy_enabled, &autoconfig, &self.url) {
+            return Ok(false);
+        }
         Ok(url == self.url && flags == (PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL)
-            && !crate::sysproxy::read_system_proxy().0 && matches!(self.guard.try_wait(), Ok(None)))
+            && matches!(self.guard.try_wait(), Ok(None)))
     }
 
 }
@@ -122,6 +196,15 @@ impl Drop for Lease {
     fn drop(&mut self) {
         if let Err(error) = recover(Some(&self.url)) { crate::logging::log_add("https", &error); }
         self.guard.stdin.take();
+        // Страж после закрытия stdin сам снимает наш PAC; ждём его ограниченное
+        // время, чтобы зависший страж не вешал выход Sentor и остановку захвата.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.guard.try_wait().ok().flatten().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if self.guard.try_wait().ok().flatten().is_none() {
+            let _ = self.guard.kill();
+        }
         let _ = self.guard.wait();
     }
 }
@@ -139,7 +222,23 @@ pub(super) fn recover(expected: Option<&str>) -> Result<(), String> {
     recover_locked(expected)
 }
 
+// PAC-сервер живой? Тогда запись принадлежит работающему экземпляру
+// (в т.ч. старой версии без pid) и стартовая уборка не должна её снимать.
+fn pac_alive(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else { return false };
+    let Some((port, _)) = rest.split_once('/') else { return false };
+    let Ok(port) = port.parse::<u16>() else { return false };
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    )
+    .is_ok()
+}
+
 pub(super) fn recover_locked(expected: Option<&str>) -> Result<(), String> {
+    // Вызывается и из prepare_vpn_proxy, который держит LOCK: межпроцессная
+    // блокировка берётся здесь, чтобы покрыть оба входа.
+    let _ipc = IpcLock::acquire();
     let path = directory().join(FILE);
     let data = match std::fs::read(&path) {
         Ok(data) => data,
@@ -148,6 +247,11 @@ pub(super) fn recover_locked(expected: Option<&str>) -> Result<(), String> {
     };
     let lease: Record = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
     if expected.is_some_and(|url| url != lease.url) { return Ok(()); }
+    // Стартовая уборка (expected = None) не трогает аренду другого живого
+    // экземпляра: иначе второй Sentor выключил бы PAC первому.
+    if expected.is_none() && lease.pid != std::process::id() && pac_alive(&lease.url) {
+        return Ok(());
+    }
     let (flags, url) = current()?;
     if let Some((restore_flags, restore_url)) = lease.restoration(flags, &url) {
         set(restore_flags, restore_url)?;
@@ -162,7 +266,7 @@ mod tests {
     use super::*;
     #[test]
     fn release_preserves_a_new_proxy_or_a_replaced_pac() {
-        let lease = Record { old_flags: PROXY_TYPE_DIRECT, old_url: String::new(),
+        let lease = Record { old_flags: PROXY_TYPE_DIRECT, old_url: String::new(), pid: 0,
             url: "http://127.0.0.1:52525/sentor-https-0123456789abcdef0123456789abcdef.pac".into() };
         let active = PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL;
         assert_eq!(lease.restoration(active, &lease.url), Some((PROXY_TYPE_DIRECT, "")));
@@ -171,6 +275,23 @@ mod tests {
         assert_eq!(lease.restoration(PROXY_TYPE_DIRECT, ""), None);
         let invalid = Record { old_url: "http://example.org/unrelated.pac".into(), ..lease };
         assert_eq!(invalid.restoration(active, &invalid.url), None);
+    }
+    #[test]
+    fn active_accepts_only_own_pac_without_a_manual_proxy() {
+        let own = "http://127.0.0.1:54545/sentor-https-0123456789abcdef0123456789abcdef.pac";
+        assert!(!foreign_proxy_or_pac(false, "", own));
+        assert!(!foreign_proxy_or_pac(false, own, own));
+        assert!(!foreign_proxy_or_pac(false, &own.to_uppercase(), own));
+        assert!(foreign_proxy_or_pac(true, "", own));
+        assert!(foreign_proxy_or_pac(false, "http://example.org/office.pac", own));
+    }
+    #[test]
+    fn pac_alive_accepts_only_loopback_http_urls() {
+        assert!(!pac_alive(""));
+        assert!(!pac_alive("http://example.org/proxy.pac"));
+        assert!(!pac_alive("https://127.0.0.1:8080/proxy.pac"));
+        assert!(!pac_alive("http://127.0.0.1:not-a-port/proxy.pac"));
+        assert!(!pac_alive("http://127.0.0.1:8080"));
     }
     #[test]
     fn only_own_loopback_url_and_unconfigured_network_are_eligible() {

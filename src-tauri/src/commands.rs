@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tauri::Manager;
 
@@ -13,6 +14,48 @@ use crate::models::*;
 use crate::paths;
 use crate::state::AppState;
 use crate::store;
+
+// ---------- намерения пользователя (гонки долгих команд) ----------
+
+// Поколения запросов «подключить» и «отключить/удалить». Установка ядра в
+// vpn_connect_impl идёт ДО conn.start и может длиться десятки секунд: за это
+// время пользователь мог нажать «Отключить», удалить сервер или выбрать
+// другой. conn.start сам защищается от Stop, начавшегося ПОСЛЕ его вызова,
+// но не от Stop, случившегося раньше, пока мы ещё качали ядро.
+static CONNECT_SEQ: AtomicU64 = AtomicU64::new(0);
+static STOP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn bump_stop_intent() {
+    STOP_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+// Гейт фонового включения/выключения DNS-защиты: запросы из vpn_set_settings и
+// dns_set_power раньше запускали два независимых потока, и порядок захвата
+// блокировки внутри adsdns был не определён (ON→OFF мог закончиться ON).
+// Теперь выполняется только ПОСЛЕДНИЙ запрос: остальные видят несовпадение
+// поколения и выходят. Это гарантирует соответствие финального состояния
+// последней настройке независимо от порядка потоков.
+static ADS_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ADS_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn ads_toggle_next() -> u64 {
+    ADS_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+// Выполняет переключение под гейтом, только если запрос всё ещё последний.
+fn ads_toggle_run(tools: &Path, on: bool, gen: u64) -> bool {
+    let _gate = ADS_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    if ADS_GEN.load(Ordering::SeqCst) != gen {
+        return false; // пришёл более новый запрос — он и применит состояние
+    }
+    let msg = if on {
+        crate::adsdns::adsdns_start(tools)
+    } else {
+        crate::adsdns::adsdns_stop(tools)
+    };
+    crate::logging::log_add("adsdns", &msg);
+    true
+}
 
 // ---------- процесс/утилиты ----------
 
@@ -24,6 +67,8 @@ pub fn ping() -> String {
 // внутренняя остановка VPN для модулей-туннелей (cqstt/wdtt): TUN-маршруты общие
 pub fn vpn_disconnect_cmd(app: &tauri::AppHandle) -> String {
     let st = app.state::<std::sync::Arc<AppState>>();
+    // отменяем «подключение», которое ещё качает ядро (см. CONNECT_SEQ)
+    bump_stop_intent();
     st.conn.stop(app);
     "ok".to_string()
 }
@@ -101,7 +146,7 @@ fn is_pe(path: &Path) -> (i64, bool) {
 
 // ---------- статус / трафик ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_status(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Status {
     let tools = state.tools();
     let (zdir, installed) = paths::zapret_dir(&tools);
@@ -159,8 +204,11 @@ pub fn get_traffic(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Traffic
                     st.relay_pid = s.pid;
                     st.relay_prev = s.bytes;
                 } else if s.pid != st.relay_pid {
-                    // Новый процесс релея — его счётчик с нуля.
-                    d_tg = s.bytes;
+                    // Новый процесс релея: его счётчик начался с нуля. Это
+                    // baseline, а НЕ трафик — раньше весь счётчик делился на
+                    // ~2 с интервала и на графике был всплеск в сотни МБ/с.
+                    // Накопленный итог от этого не теряется: байты старого
+                    // процесса уже учтены в totals.
                     st.relay_pid = s.pid;
                     st.relay_prev = s.bytes;
                 } else if s.bytes < st.relay_prev {
@@ -313,11 +361,11 @@ pub fn get_logs() -> String {
 }
 
 #[tauri::command]
-pub async fn save_logs_file() -> Result<String, String> {
+pub async fn save_logs_file() -> String {
     // rfd::FileDialog — модальный COM-диалог: в синхронной команде он шёл
     // инлайн на главном потоке внутри IPC-колбэка (риск фриза/дедлока, см.
     // комментарий к open_checker). Диалог + запись — в отдельном потоке.
-    Ok(tauri::async_runtime::spawn_blocking(|| {
+    tauri::async_runtime::spawn_blocking(|| {
         let default_name = format!("sentor-log-{}", chrono::Local::now().format("%Y-%m-%d_%H-%M"));
         let path: Option<PathBuf> = rfd::FileDialog::new()
             .set_title("Куда сохранить лог")
@@ -334,7 +382,7 @@ pub async fn save_logs_file() -> Result<String, String> {
         }
     })
     .await
-    .unwrap_or_else(|e| format!("❌ {}", e)))
+    .unwrap_or_else(|e| format!("❌ {}", e))
 }
 
 #[tauri::command]
@@ -360,10 +408,12 @@ pub fn open_tools_folder(state: tauri::State<'_, std::sync::Arc<AppState>>) -> S
 
 #[tauri::command]
 pub async fn install_zapret(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Result<String, String> {
+    // Единый контракт: результат-строка (✅/❌) в Ok; Err не используется.
+    // Tauri требует Result у async-команды с заимствованным State.
     let st = state.inner().clone();
     Ok(tauri::async_runtime::spawn_blocking(move || crate::tools::install_zapret(&st.tools()))
         .await
-                .unwrap_or_else(|e| format!("❌ {}", e)))
+        .unwrap_or_else(|e| format!("❌ {}", e)))
 }
 
 #[tauri::command]
@@ -392,10 +442,11 @@ pub async fn update_tg_proxy(state: tauri::State<'_, std::sync::Arc<AppState>>, 
 
 #[tauri::command]
 pub async fn start_strategy(state: tauri::State<'_, std::sync::Arc<AppState>>, name: String) -> Result<String, String> {
+    // Единый контракт: результат-строка (✅/❌) в Ok, см. install_zapret.
     let st = state.inner().clone();
     Ok(tauri::async_runtime::spawn_blocking(move || crate::tools::start_strategy(&st, &name))
         .await
-                .unwrap_or_else(|e| format!("❌ {}", e)))
+        .unwrap_or_else(|e| format!("❌ {}", e)))
 }
 
 #[tauri::command]
@@ -499,7 +550,9 @@ pub async fn open_checker(app: tauri::AppHandle) -> String {
         std::sync::Condvar::new(),
     ));
     let created2 = created.clone();
-    let _ = app.run_on_main_thread(move || {
+    // ошибку постинга раньше глотали (`let _`): окно не откроется, а
+    // пользователь 3 с ждал и получал невнятный таймаут
+    let posted = app.run_on_main_thread(move || {
         let res = tauri::WebviewWindowBuilder::new(
             &app2,
             "checker",
@@ -514,6 +567,9 @@ pub async fn open_checker(app: tauri::AppHandle) -> String {
         *g = Some(res.map(|_| ()).map_err(|e| e.to_string()));
         cv.notify_all();
     });
+    if let Err(e) = posted {
+        return format!("❌ Окно проверки не открылось: {}", e);
+    }
     // постинг замыкания асинхронный: мгновенное чтение мьютекса ловило гонку —
     // event loop ещё не успел выполнить build(), и окно «не открывалось»
     // с дефолтным «не выполнено», хотя окно открывалось нормально.
@@ -527,35 +583,39 @@ pub async fn open_checker(app: tauri::AppHandle) -> String {
             .unwrap_or_else(|e| e.into_inner());
         g = g2;
     }
-    let res = match &*g {
-        Some(r) => r.clone(),
-        None => Err("главный поток не ответил за 3 с".to_string()),
-    };
-    match res {
-        Ok(_) => "🪟 Окно проверки открыто".to_string(),
-        Err(e) => format!("❌ Окно проверки не открылось: {}", e),
+    match &*g {
+        Some(Ok(_)) => "🪟 Окно проверки открыто".to_string(),
+        Some(Err(e)) => format!("❌ Окно проверки не открылось: {}", e),
+        // Таймаут — НЕ ошибка: замыкание уже стоит в очереди event loop и
+        // окно откроется позже (на медленной машине build() может идти дольше
+        // 3 с). Раньше здесь была ложная «❌ Окно не открылось».
+        None => "⏳ Окно проверки открывается (главный поток занят)…".to_string(),
     }
 }
 
 // ---------- pwdtt ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pwdtt_servers(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Vec<PwdttServer> {
     store::load_pwdtt_servers(&state.tools())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pwdtt_save_server(state: tauri::State<'_, std::sync::Arc<AppState>>, s: PwdttServer) -> String {
     let mut s = s;
     s.id = s.id.trim().to_string();
     s.name = s.name.trim().to_string();
     s.peer = s.peer.trim().to_string();
-    s.password = s.password.trim().to_string();
-    if s.name.is_empty() || s.peer.is_empty() || s.password.is_empty() {
+    // Пароль НЕ тримим: пробелы по краям могут быть частью credential'а,
+    // а молча изменённый пароль даёт невнятную ошибку авторизации.
+    if s.name.is_empty() || s.peer.is_empty() || s.password.trim().is_empty() {
         return "⚠️ Укажи имя, адрес (host:port) и пароль".to_string();
     }
-    // pwdttHashList: нужен хотя бы один непустой хеш
-    if !s.hashes.lines().any(|l| !l.trim().is_empty()) {
+    // pwdttHashList: нужен хотя бы один непустой хеш, но в режиме VK Teams
+    // хеши звонков не используются вовсе — ядро берёт TURN-креды через Teams.
+    if !store::load_vpn_settings(&state.tools()).wdtt_teams()
+        && !s.hashes.lines().any(|l| !l.trim().is_empty())
+    {
         return "⚠️ Нужен хотя бы один хеш VK-звонка".to_string();
     }
     if s.id.is_empty() {
@@ -581,7 +641,7 @@ pub fn pwdtt_save_server(state: tauri::State<'_, std::sync::Arc<AppState>>, s: P
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pwdtt_remove_server(state: tauri::State<'_, std::sync::Arc<AppState>>, id: String) -> String {
     let tools = state.tools();
     let _guard = state.pwdtt_store.lock().unwrap_or_else(|e| e.into_inner());
@@ -617,6 +677,7 @@ pub async fn pwdtt_connect(
     // всё это шло на главном потоке — UI висел до ~12 с на каждый «Подключить»
     // WDTT. Как cqstt_connect — в отдельный поток.
     let st = state.inner().clone();
+    // Единый контракт: строка результата в Ok (см. install_zapret)
     Ok(tauri::async_runtime::spawn_blocking(move || {
         let tools = st.tools();
         let list = store::load_pwdtt_servers(&tools);
@@ -642,7 +703,7 @@ pub async fn pwdtt_disconnect() -> Result<String, String> {
         .unwrap_or_else(|_| "❌ Сбой потока остановки".into()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pwdtt_import_link(link: String) -> String {
     match crate::wdtt_session::import_link_impl(&link) {
         Ok((name, peer)) => format!("✅ Добавлено из ссылки: {} ({})", name, peer),
@@ -665,27 +726,18 @@ pub fn pwdtt_log() -> String {
     crate::wdtt_session::log_text()
 }
 
+// «Получить новые креды»: сбрасывает кэш TURN-кредов VK Teams. Действующее
+// подключение продолжит работать на уже полученных кредах до переподключения.
 #[tauri::command]
-pub fn pwdtt_vk_account_status(
-    state: tauri::State<'_, std::sync::Arc<AppState>>,
-) -> crate::vk_account::AccountStatus {
-    crate::vk_account::status(&state.tools())
-}
-
-#[tauri::command]
-pub async fn pwdtt_vk_account_login(
-    app: tauri::AppHandle,
+pub fn pwdtt_teams_reset(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<String, String> {
-    crate::vk_account::start_login(app, state.tools())
-}
-
-#[tauri::command]
-pub fn pwdtt_vk_account_logout(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, std::sync::Arc<AppState>>,
-) -> Result<String, String> {
-    crate::vk_account::logout(&app, &state.tools())
+    let path = crate::paths::pwdtt_dir(&state.tools()).join("teams_creds.json");
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok("Кэш VK Teams сброшен — новые креды будут получены при следующем подключении".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("Кэш VK Teams уже пуст".into()),
+        Err(e) => Err(format!("Не удалить кэш VK Teams: {}", e)),
+    }
 }
 
 // ---------- cqstt (CSQTT — туннель через TURN/RTP) ----------
@@ -707,12 +759,31 @@ fn cqstt_with_default_port(peer: &str) -> String {
     format!("{}:{}", p, CQSTT_DEFAULT_PORT)
 }
 
-#[tauri::command]
+// host из peer (host:port, [v6]:port или голый IPv6 без порта).
+// rsplit_once(':') ломался на IPv6 без скобок («2001:db8::1» → host
+// «2001:db8:» + «порт» 1), собирая мусорный адрес без ошибки.
+fn host_of_peer(peer: &str) -> &str {
+    let p = peer.trim();
+    if let Some(rest) = p.strip_prefix('[') {
+        if let Some(rb) = rest.find(']') {
+            return &p[..rb + 2]; // с закрывающей скобкой: "[v6]"
+        }
+    }
+    if p.parse::<std::net::Ipv6Addr>().is_ok() {
+        return p; // голый IPv6 без порта
+    }
+    match p.rsplit_once(':') {
+        Some((h, _)) if !h.is_empty() => h,
+        _ => p,
+    }
+}
+
+#[tauri::command(async)]
 pub fn cqstt_servers(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Vec<CqsttServer> {
     store::load_cqstt_servers(&state.tools())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cqstt_save_server(state: tauri::State<'_, std::sync::Arc<AppState>>, s: CqsttServer) -> String {
     let tools = state.tools();
     let mut s = s;
@@ -734,6 +805,19 @@ pub fn cqstt_save_server(state: tauri::State<'_, std::sync::Arc<AppState>>, s: C
     }
     let _guard = state.cqstt_store.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = store::load_cqstt_servers(&tools);
+    // Сначала по id: при редактировании сервера могли поменяться peer/password,
+    // и дедупликация только по ним оставила бы старую запись (дубль), а новый
+    // id потерялся бы. Сейчас фронтенд для новых шлёт id:'', но контракт
+    // команды принимает id — ведём себя по нему.
+    if !s.id.is_empty() {
+        if let Some(existing) = list.iter_mut().find(|x| x.id == s.id) {
+            *existing = s.clone();
+            if store::save_cqstt_servers(&tools, &list).is_err() {
+                return "❌ Не удалось сохранить".into();
+            }
+            return format!("✅ Сервер сохранён: {}", s.name);
+        }
+    }
     // dedupe по (peer, password)
     let key = format!("{}|{}", s.peer.trim(), s.password.trim());
     if let Some(existing) = list.iter_mut().find(|x| format!("{}|{}", x.peer.trim(), x.password.trim()) == key) {
@@ -756,20 +840,26 @@ pub fn cqstt_save_server(state: tauri::State<'_, std::sync::Arc<AppState>>, s: C
     format!("✅ Сервер сохранён: {}", s.name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cqstt_remove_server(state: tauri::State<'_, std::sync::Arc<AppState>>, id: String) -> String {
     let tools = state.tools();
     let mut name = id.clone();
     let _guard = state.cqstt_store.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = store::load_cqstt_servers(&tools);
+    let mut found = false;
     list.retain(|s| {
         if s.id == id {
+            found = true;
             name = s.name.clone();
             false
         } else {
             true
         }
     });
+    if !found {
+        // раньше при несуществующем id возвращалось «🗑 Удалено: <id>»
+        return "⚠️ Сервер не найден".to_string();
+    }
     if store::save_cqstt_servers(&tools, &list).is_err() {
         return "❌ Не удалось сохранить список".into();
     }
@@ -784,6 +874,7 @@ pub async fn cqstt_connect(
     // connect() тяжёлый (wintun/маршруты) и раньше паниковал прямо на
     // main-потоке, убивая всё приложение: гоняем в отдельном потоке
     let st = state.inner().clone();
+    // Единый контракт: строка результата в Ok (см. install_zapret)
     Ok(tauri::async_runtime::spawn_blocking(move || {
         let tools = st.tools();
         let server = {
@@ -810,7 +901,7 @@ pub fn cqstt_disconnect() -> String {
     crate::cqstt_session::disconnect_in_background()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cqstt_import_link(state: tauri::State<'_, std::sync::Arc<AppState>>, link: String) -> String {
     // Конвертация WDTT-ссылок (wdtt:// / qwdtt://config) в CSQTT-сервер:
     // WDTT и CSQTT — разные сервисы, dtls/wg-порты из ссылки не подходят,
@@ -825,13 +916,7 @@ pub fn cqstt_import_link(state: tauri::State<'_, std::sync::Arc<AppState>>, link
             Ok(p) => p,
             Err(e) => return format!("❌ {}", e),
         };
-        let host = p
-            .peer
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(p.peer.as_str())
-            .trim()
-            .to_string();
+        let host = host_of_peer(&p.peer).to_string();
         // Хеши берём из СЫРОЙ ссылки с сохранением регистра: pwdtt_parse_link
         // приводит их к нижнему регистру (у WDTT они регистронезависимы), а
         // VK-хеши CSQTT регистрозависимы — искажённый хеш сервер молча
@@ -841,12 +926,12 @@ pub fn cqstt_import_link(state: tauri::State<'_, std::sync::Arc<AppState>>, link
             if let Some(i) = rest.rfind('#') {
                 rest.truncate(i);
             }
-            let f: Vec<&str> = rest.split(':').collect();
-            if f.len() > 5 {
-                f[5..].join("\n")
-            } else {
-                String::new()
-            }
+            // Формат wdtt://host:dtls:wg:proxy:password[:hash1:hash2...]
+            // позиционный (так же его режет pwdtt_parse_link): хеши — всё
+            // после 5-го ':', splitn(6) сохраняет ':' внутри хешей. ':' внутри
+            // пароля формат не различает в принципе (тот же парсер возьмёт
+            // fields[4] обрезанным) — это ограничение формата, а не наше.
+            rest.splitn(6, ':').nth(5).unwrap_or("").to_string()
         } else {
             // qwdtt://config?hashes= — query-парсер регистр не искажает
             p.hashes.clone()
@@ -1022,17 +1107,17 @@ pub fn cqstt_log() -> String {
 
 // ---------- vpn ----------
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_list(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Vec<VpnProxy> {
     store::load_vpn_proxies(&state.tools())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_list_subscriptions(state: tauri::State<'_, std::sync::Arc<AppState>>) -> Vec<VpnSubscription> {
     store::load_vpn_subs(&state.tools())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_get_settings(state: tauri::State<'_, std::sync::Arc<AppState>>) -> VpnSettings {
     store::load_vpn_settings(&state.tools())
 }
@@ -1071,13 +1156,13 @@ pub fn vpn_set_settings(state: tauri::State<'_, std::sync::Arc<AppState>>, s: Vp
     if s.ads_block.unwrap_or(false) != old.ads_block.unwrap_or(false) {
         let tools2 = tools.clone();
         let on = s.ads_block.unwrap_or(false);
+        // гейт: при быстром ON→OFF выполнится только последний запрос
+        // (см. ADS_GATE) — иначе потоки могли захватить блокировку adsdns
+        // в обратном порядке и оставить резолвер включённым при выключенной
+        // настройке (или наоборот)
+        let gen = ads_toggle_next();
         std::thread::spawn(move || {
-            let msg = if on {
-                crate::adsdns::adsdns_start(&tools2)
-            } else {
-                crate::adsdns::adsdns_stop(&tools2)
-            };
-            crate::logging::log_add("adsdns", &msg);
+            ads_toggle_run(&tools2, on, gen);
         });
     }
     "ok".to_string()
@@ -1113,6 +1198,9 @@ pub fn vpn_remove(state: tauri::State<'_, std::sync::Arc<AppState>>, app: tauri:
         id == state.conn.active_id()
     };
     if was_active {
+        // сервер удалён во время подключения/работы: отменяем и незавершённый
+        // старт, который ещё устанавливает ядро (см. CONNECT_SEQ)
+        bump_stop_intent();
         state.conn.stop(&app);
     }
     "🗑 Удалено".to_string()
@@ -1155,10 +1243,14 @@ pub fn vpn_remove_subscription(state: tauri::State<'_, std::sync::Arc<AppState>>
             kept.push(p);
         }
         if let Err(e) = store::save_vpn_proxies(&tools, &kept) {
+            // Не принимаем решение «гасить ли соединение» по НЕсохранённым
+            // данным: на диске остались ключи удалённой подписки, а `kept` —
+            // только в памяти. Сообщаем об ошибке и не трогаем подключение.
             log_add(
                 "vpn",
                 &format!("не удалось обновить proxies.json после удаления подписки: {}", e),
             );
+            return format!("⚠️ Подписка удалена, но её серверы не убраны с диска: {}", e);
         }
         let active = state.conn.active_id();
         if !active.is_empty() && !kept.iter().any(|p| p.id == active) {
@@ -1169,12 +1261,13 @@ pub fn vpn_remove_subscription(state: tauri::State<'_, std::sync::Arc<AppState>>
     };
     if need_stop {
         // активный сервер был из удалённой подписки — отключаемся
+        bump_stop_intent();
         state.conn.stop(&app);
     }
     msg
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_add_link(state: tauri::State<'_, std::sync::Arc<AppState>>, link: String, sub_id: String) -> String {
     use crate::vpnlinks::parse_link;
     let link = link.trim().to_string();
@@ -1330,11 +1423,10 @@ fn refresh_subscription_impl(state: &AppState, id: &str) -> String {
         } else {
             resolved_url = inner.clone();
             let st = store::load_vpn_settings(&tools);
+            let spoof = crate::subfetch::Spoof::from_settings(&st);
             match crate::subfetch::sub_fetch_content_info(
                 inner.trim(),
-                st.spoof_ua.trim(),
-                st.spoof_hwid.trim(),
-                st.spoof_os.trim(),
+                &spoof,
                 0,
                 Some(&info_cell),
                 None,
@@ -1345,11 +1437,10 @@ fn refresh_subscription_impl(state: &AppState, id: &str) -> String {
         }
     } else {
         let st = store::load_vpn_settings(&tools);
+        let spoof = crate::subfetch::Spoof::from_settings(&st);
         match crate::subfetch::sub_fetch_content_info(
             &sub_url,
-            st.spoof_ua.trim(),
-            st.spoof_hwid.trim(),
-            st.spoof_os.trim(),
+            &spoof,
             0,
             Some(&info_cell),
             None,
@@ -1394,11 +1485,7 @@ fn refresh_subscription_impl(state: &AppState, id: &str) -> String {
             if !same_scope {
                 continue;
             }
-            if !p.raw.is_empty() && x.raw == p.raw {
-                dup = true;
-                break;
-            }
-            if x.proto == p.proto && x.host == p.host && x.port == p.port && x.name == p.name {
+            if same_server_config(x, &p) {
                 dup = true;
                 break;
             }
@@ -1569,7 +1656,9 @@ fn vpn_add_subscription_impl(state: &AppState, name: String, link: String) -> St
             Err(e) => return format!("❌ Ссылка не расшифровывается: {}", e),
             Ok(x) => x,
         };
-        if !inner_name.is_empty() {
+        // имя из клиентской ссылки подставляем только если пользователь своё
+        // не задал (пусто/«подписка»/хост) — раньше оно перетиралось всегда
+        if !inner_name.is_empty() && is_auto_sub_name(&name, &link) {
             name = inner_name;
         }
         resolved = inner;
@@ -1664,7 +1753,166 @@ fn vpn_add_subscription_impl(state: &AppState, name: String, link: String) -> St
     refresh_subscription_impl(&state, &new_id)
 }
 
-#[tauri::command]
+// vpn_import_subscription_text — импорт уже пойманного тела подписки
+// (Happ): разбор тем же парсером, что и у обычной подписки. Сырое тело
+// на диск не пишем — в нём токены; в журнал тоже не пишем.
+#[tauri::command(async)]
+pub fn vpn_import_subscription_text(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    text: String,
+    name: String,
+    info: Option<serde_json::Value>,
+) -> Result<String, String> {
+    vpn_import_subscription_text_impl(&state, &text, &name, info)
+}
+
+// Вынесено из команды для тестов (tauri::State в тесте не собрать).
+fn vpn_import_subscription_text_impl(
+    state: &AppState,
+    text: &str,
+    name: &str,
+    info: Option<serde_json::Value>,
+) -> Result<String, String> {
+    // разбор ДО мьютекса: parse_subscription_body может ходить в сеть за
+    // вложенными ссылками (до 20 с) — держать vpn_store всё это время нельзя
+    let tools = state.tools();
+    let parsed = crate::subparse::parse_subscription_body(&tools, text);
+    vpn_import_parsed_impl(state, parsed, name, info)
+}
+
+// Один и тот же сервер? Сравниваем и extra (транспорт, security, sni, cred):
+// одинаковая тройка proto/host/port/name с разным транспортом (ws vs xhttp) —
+// это разные конфиги, терять второй нельзя.
+fn same_server_config(a: &VpnProxy, b: &VpnProxy) -> bool {
+    if !a.raw.is_empty() && !b.raw.is_empty() && a.raw == b.raw {
+        return true;
+    }
+    a.proto == b.proto && a.host == b.host && a.port == b.port && a.name == b.name && a.extra == b.extra
+}
+
+// Общая часть импорта пойманной подписки: уже разобранные серверы кладутся в
+// подписку с именем name. Нужна и перехвату Happ: он импортирует выбранные
+// пользователем серверы из строки сессии.
+pub(crate) fn vpn_import_parsed_impl(
+    state: &AppState,
+    parsed: Vec<VpnProxy>,
+    name: &str,
+    info: Option<serde_json::Value>,
+) -> Result<String, String> {
+    use crate::models::VpnSubscription;
+    // метаданные ответа панели (название, описание, срок, трафик, URL) — как при
+    // обычном обновлении подписки; всё необязательное
+    let info = info.unwrap_or_default();
+    let text_field = |key: &str| info.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let number = |key: &str| info.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+    let title = text_field("title");
+    let name = name.trim();
+    let name = if name.is_empty() { if title.is_empty() { "Happ" } else { title.as_str() } } else { name };
+    if parsed.is_empty() {
+        return Err(format!("❌ {}: не удалось распознать ни одного конфига в ответе", name));
+    }
+    let tools = state.tools();
+    let _guard = state.vpn_store.lock().unwrap_or_else(|e| e.into_inner());
+    let mut subs = store::load_vpn_subs(&tools);
+    // для отката, если серверы не запишутся (см. ниже)
+    let subs_before = subs.clone();
+    // подписка с таким именем уже есть (например, её завёл фронтенд по
+    // пойманному URL) — доливаем в неё, иначе заводим пустую группу
+    let sub_id = match subs.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
+        Some(s) => s.id.clone(),
+        None => {
+            let id = crate::vpnlinks::new_id();
+            subs.push(VpnSubscription {
+                id: id.clone(),
+                name: name.to_string(),
+                // пойманный URL даёт рабочее «обновить» без повторного Happ
+                url: text_field("url"),
+                resolved_url: None,
+                added_at: now_unix(),
+                updated_at: now_unix(),
+                count: 0,
+                profile_title: None,
+                announce: None,
+                web_page_url: None,
+                support_url: None,
+                info_upload: None,
+                info_download: None,
+                info_total: None,
+                info_expire: None,
+            });
+            id
+        }
+    };
+    let mut proxies = store::load_vpn_proxies(&tools);
+    let mut added = 0i64;
+    for mut p in parsed {
+        // дубли как у обычной подписки: по сырой ссылке или по узлу
+        let dup = proxies.iter().any(|x| same_server_config(x, &p));
+        if dup {
+            continue;
+        }
+        p.sub_id = Some(sub_id.clone());
+        p.manual = Some(false);
+        proxies.push(p);
+        added += 1;
+    }
+    if added == 0 {
+        return Err(format!("⚠️ {}: все конфиги уже есть в списке", name));
+    }
+    let count = proxies
+        .iter()
+        .filter(|p| p.sub_id.as_deref() == Some(sub_id.as_str()))
+        .count() as i64;
+    if let Some(s) = subs.iter_mut().find(|s| s.id == sub_id) {
+        s.count = count;
+        s.updated_at = now_unix();
+        // метаданные панели: только непустыми значениями, как при обновлении
+        if !title.is_empty() {
+            s.profile_title = Some(title.clone());
+            if is_auto_sub_name(&s.name, &s.url) {
+                s.name = title.clone();
+            }
+        }
+        let announce = text_field("announce");
+        if !announce.is_empty() {
+            s.announce = Some(announce);
+        }
+        let web = text_field("web_page_url");
+        if !web.is_empty() {
+            s.web_page_url = Some(web);
+        }
+        let support = text_field("support_url");
+        if !support.is_empty() {
+            s.support_url = Some(support);
+        }
+        if s.url.is_empty() {
+            s.url = text_field("url");
+        }
+        let (up, down, total, expire) = (number("upload"), number("download"), number("total"), number("expire"));
+        if up > 0 || down > 0 || total > 0 || expire > 0 {
+            s.info_upload = Some(up);
+            s.info_download = Some(down);
+            s.info_total = Some(total);
+            s.info_expire = Some(expire);
+        }
+    }
+    // ПОРЯДОК ВАЖЕН: сначала подписка, потом серверы. Раньше серверы писались
+    // первыми, и при сбое записи подписки на диске оставались серверы-сироты с
+    // sub_id несуществующей подписки; повторный импорт отвечал «все конфиги уже
+    // есть» и никогда её не создавал. Теперь сбой второй записи откатывает
+    // первую, а если откат тоже не удался — повторный импорт просто дольёт
+    // серверы в уже существующую подписку.
+    if let Err(e) = store::save_vpn_subs(&tools, &subs) {
+        return Err(format!("❌ Подписка не сохранилась на диск: {}", e));
+    }
+    if let Err(e) = store::save_vpn_proxies(&tools, &proxies) {
+        let _ = store::save_vpn_subs(&tools, &subs_before);
+        return Err(format!("❌ Не сохранилось на диск: {}", e));
+    }
+    Ok(format!("✅ Добавлено {} конфигов из {}", added, name))
+}
+
+#[tauri::command(async)]
 pub fn vpn_add_warp_config(state: tauri::State<'_, std::sync::Arc<AppState>>, name: String, conf: String) -> String {
     crate::warp::add_warp_config(&state, &name, &conf)
 }
@@ -1687,6 +1935,10 @@ pub fn vpn_connect(
 
 pub(crate) fn vpn_connect_impl(state: &std::sync::Arc<AppState>, app: tauri::AppHandle, id: String, force: bool) -> String {
     let tools = state.tools();
+    // Намерение на момент клика: установка ядра ниже идёт без vpn_store и
+    // может занять десятки секунд, за которые клик может устареть.
+    let my_seq = CONNECT_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let stop_seq0 = STOP_SEQ.load(Ordering::SeqCst);
     // настройки и сервер — под vpnStoreMu (как в Go). Авто-включение режима и
     // обратная запись settings.json — под ТЕМ ЖЕ guard'ом: запись вне лока
     // давала lost update с параллельным vpn_set_settings.
@@ -1745,12 +1997,36 @@ pub(crate) fn vpn_connect_impl(state: &std::sync::Arc<AppState>, app: tauri::App
             }
         }
     }
+    // Пока качали/распаковывали ядро, клик мог устареть: пользователь нажал
+    // «Отключить», удалил сервер или выбрал другой. Без этих проверок start
+    // поднимал соединение уже после stop/удаления (UI показывал «отключено»,
+    // а TUN/прокси были живы, вплоть до удалённого сервера).
+    if CONNECT_SEQ.load(Ordering::SeqCst) != my_seq {
+        return "⏹ Подключение отменено: выбран другой сервер".to_string();
+    }
+    if STOP_SEQ.load(Ordering::SeqCst) != stop_seq0 {
+        return "⏹ Подключение отменено: отключено пользователем".to_string();
+    }
+    {
+        // сервер могли удалить, пока шла установка ядра
+        let _guard = state.vpn_store.lock().unwrap_or_else(|e| e.into_inner());
+        if !store::load_vpn_proxies(&tools).iter().any(|x| x.id == id) {
+            return "❌ Сервер удалён".to_string();
+        }
+    }
     // Подключение глушит «Тест задержки»: его временные ядра делят с пробой
     // сеть, а на ключ во время его же пинга приходят два соединения.
     crate::ping::vpn_ping_kill_all();
-    let (ok, err) = state.conn.clone().start(app, p.clone(), core, st, force);
+    let (ok, err) = state.conn.clone().start(app.clone(), p.clone(), core, st, force);
     if !ok {
         return err;
+    }
+    // Последняя страховка: если Stop пришёл между проверкой выше и регистрацией
+    // старта, conn.start его не увидит. Гасим поднятое, но только если активен
+    // именно наш сервер (иначе убьём более новое подключение).
+    if STOP_SEQ.load(Ordering::SeqCst) != stop_seq0 && state.conn.active_id() == p.id {
+        state.conn.stop(&app);
+        return "⏹ Подключение отменено: отключено пользователем".to_string();
     }
     format!("⏳ Подключаюсь: {}", p.name)
 }
@@ -1759,6 +2035,8 @@ pub(crate) fn vpn_connect_impl(state: &std::sync::Arc<AppState>, app: tauri::App
 pub fn vpn_disconnect(state: tauri::State<'_, std::sync::Arc<AppState>>, app: tauri::AppHandle) -> String {
     // async): stop() ждёт смерти ядра (до 2 с) и исчезновения TUN-адаптера
     // (до 8 с) под мьютексом — на главном потоке это фриз UI на ~10 с.
+    // bump: отменяем «подключение», которое ещё устанавливает ядро
+    bump_stop_intent();
     state.conn.stop(&app);
     "✅ Отключено".to_string()
 }
@@ -1768,7 +2046,8 @@ pub async fn vpn_export_warp_conf(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
     id: String,
 ) -> Result<String, String> {
-    // rfd-диалог в отдельном потоке (см. save_logs_file)
+    // rfd-диалог в отдельном потоке (см. save_logs_file).
+    // Единый контракт: строка результата в Ok (см. install_zapret).
     let st = state.inner().clone();
     Ok(tauri::async_runtime::spawn_blocking(move || crate::warp::export_warp_conf(&st, &id))
         .await
@@ -2021,13 +2300,77 @@ mod tests {
         let s3 = csqtt_parse_v2("v=2&peer=9.9.9.9:47000&password=x").unwrap();
         assert_eq!(s3.peer, "9.9.9.9:47000");
     }
+
+    #[test]
+    fn host_of_peer_handles_ipv6() {
+        assert_eq!(host_of_peer("1.2.3.4:46000"), "1.2.3.4");
+        assert_eq!(host_of_peer("[2001:db8::1]:46000"), "[2001:db8::1]");
+        // голый IPv6 без порта раньше резался по последнему ':'
+        assert_eq!(host_of_peer("2001:db8::1"), "2001:db8::1");
+        assert_eq!(host_of_peer("example.com"), "example.com");
+    }
+
+    #[test]
+    fn import_subscription_text_keeps_same_name_with_other_transport() {
+        let tmp = std::env::temp_dir().join(format!("sentor-test-{}", uuid::Uuid::new_v4()));
+        let tools = tmp.join("NetTools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let state = AppState::new();
+        state.tools_dir.set(tools.clone()).unwrap();
+
+        // одинаковые proto/host/port/name, но разные path → это разные конфиги;
+        // третий — точный дубль первого и должен быть пропущен
+        let text = "vless://u@1.1.1.1:443?type=ws&path=%2Fa#Alpha\nvless://u@1.1.1.1:443?type=ws&path=%2Fb#Alpha\nvless://u@1.1.1.1:443?type=ws&path=%2Fa#Alpha\n";
+        let r = vpn_import_subscription_text_impl(&state, text, "Транспорт", None).unwrap();
+        assert!(r.starts_with("✅"), "got: {}", r);
+        let proxies: Vec<VpnProxy> = serde_json::from_str(
+            &std::fs::read_to_string(tools.join("vpn").join("proxies.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert_ne!(proxies[0].extra, proxies[1].extra);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_subscription_text_writes_both_files() {
+        let tmp = std::env::temp_dir().join(format!("sentor-test-{}", uuid::Uuid::new_v4()));
+        let tools = tmp.join("NetTools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let state = AppState::new();
+        state.tools_dir.set(tools.clone()).unwrap();
+
+        let text = "vless://u@1.1.1.1:443#Alpha\nvless://v@2.2.2.2:443#Beta\n";
+        let r = vpn_import_subscription_text_impl(&state, text, "Тест-импорт", None);
+        assert!(r.unwrap().starts_with("✅"));
+
+        let subs: Vec<VpnSubscription> = serde_json::from_str(
+            &std::fs::read_to_string(tools.join("vpn").join("subscriptions.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].count, 2);
+        let proxies: Vec<VpnProxy> = serde_json::from_str(
+            &std::fs::read_to_string(tools.join("vpn").join("proxies.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(proxies.len(), 2);
+        assert!(proxies
+            .iter()
+            .all(|p| p.sub_id.as_deref() == Some(subs[0].id.as_str())));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 // ---------- Трафик: вкладка «Трафик» (живые соединения clash-API sing-box) ----------
 
+// Тяжёлые трафиковые команды не должны держать мьютексы фоновых сборщиков на
+// UI/IPC-потоке: уводим их в пул блокирующих задач.
 #[tauri::command]
-pub fn traffic_state() -> crate::traffic::TrafficStateInfo {
-    crate::traffic::state_info()
+pub async fn traffic_state() -> Result<crate::traffic::TrafficStateInfo, String> {
+    tauri::async_runtime::spawn_blocking(crate::traffic::state_info)
+        .await
+        .map_err(|e| format!("❌ traffic_state: {}", e))
 }
 
 #[tauri::command]
@@ -2038,8 +2381,10 @@ pub async fn traffic_chart(range: String) -> Result<Vec<crate::traffic::TrafficP
 }
 
 #[tauri::command]
-pub fn traffic_usage() -> crate::traffic::TrafficUsageInfo {
-    crate::traffic::usage_info()
+pub async fn traffic_usage() -> Result<crate::traffic::TrafficUsageInfo, String> {
+    tauri::async_runtime::spawn_blocking(crate::traffic::usage_info)
+        .await
+        .map_err(|e| format!("❌ traffic_usage: {}", e))
 }
 
 #[tauri::command]
@@ -2052,8 +2397,10 @@ pub async fn traffic_icons(paths: Vec<String>) -> Result<std::collections::HashM
 // ---------- Трафик всей системы (trafsys.rs): ETW + DNS + TCP-таблицы ----------
 
 #[tauri::command]
-pub fn traffic_sys_state() -> crate::trafsys::SysStateInfo {
-    crate::trafsys::sys_info()
+pub async fn traffic_sys_state() -> Result<crate::trafsys::SysStateInfo, String> {
+    tauri::async_runtime::spawn_blocking(crate::trafsys::sys_info)
+        .await
+        .map_err(|e| format!("❌ traffic_sys_state: {}", e))
 }
 
 #[tauri::command]
@@ -2064,22 +2411,32 @@ pub async fn traffic_sys_chart(range: String) -> Result<Vec<crate::trafsys::SysP
 }
 
 #[tauri::command]
-pub fn traffic_sys_usage() -> crate::trafsys::SysUsageInfo {
-    crate::trafsys::usage_info()
+pub async fn traffic_sys_usage() -> Result<crate::trafsys::SysUsageInfo, String> {
+    tauri::async_runtime::spawn_blocking(crate::trafsys::usage_info)
+        .await
+        .map_err(|e| format!("❌ traffic_sys_usage: {}", e))
 }
 
 #[tauri::command]
-pub fn traffic_report(days: u32) -> crate::traffic_monitor::Report {
-    crate::traffic_monitor::report(days)
+pub async fn traffic_report(days: u32) -> Result<crate::traffic_monitor::Report, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::traffic_monitor::report(days))
+        .await
+        .map_err(|e| format!("❌ traffic_report: {}", e))
 }
 
 #[tauri::command]
-pub fn traffic_monitor_chart(range: String, source: String) -> Vec<crate::traffic_monitor::ChartPoint> {
-    crate::traffic_monitor::chart(&range, &source)
+pub async fn traffic_monitor_chart(range: String, source: String) -> Result<Vec<crate::traffic_monitor::ChartPoint>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::traffic_monitor::chart(&range, &source))
+        .await
+        .map_err(|e| format!("❌ traffic_monitor_chart: {}", e))
 }
 
 #[tauri::command]
-pub fn traffic_alerts() -> crate::traffic_monitor::Alerts { crate::traffic_monitor::alerts() }
+pub async fn traffic_alerts() -> Result<crate::traffic_monitor::Alerts, String> {
+    tauri::async_runtime::spawn_blocking(crate::traffic_monitor::alerts)
+        .await
+        .map_err(|e| format!("❌ traffic_alerts: {}", e))
+}
 
 #[tauri::command]
 pub async fn traffic_save_rule(rule: crate::traffic_monitor::Rule) -> Result<crate::traffic_monitor::Alerts, String> {
@@ -2091,7 +2448,7 @@ pub async fn traffic_alert_action(action: String, ids: Vec<String>, value: bool)
     tauri::async_runtime::spawn_blocking(move || crate::traffic_monitor::alert_action(&action, &ids, value)).await.map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn traffic_check_rule(id: String) -> Result<String, String> { crate::traffic_monitor::check_rule(&id) }
 
 // ---------- Пассивный системный HTTP/1.x, включён при запуске Sentor ----------
@@ -2176,6 +2533,16 @@ pub fn dns_create_profile(state: tauri::State<'_, std::sync::Arc<AppState>>, nam
 }
 
 #[tauri::command(async)]
+pub fn dns_rename_profile(state: tauri::State<'_, std::sync::Arc<AppState>>, index: usize, name: String) -> Result<serde_json::Value, String> {
+    crate::dns::rename_profile(&state, index, &name)
+}
+
+#[tauri::command(async)]
+pub fn dns_delete_profile(state: tauri::State<'_, std::sync::Arc<AppState>>, index: usize) -> Result<serde_json::Value, String> {
+    crate::dns::delete_profile(&state, index)
+}
+
+#[tauri::command(async)]
 pub fn dns_set_server(
     state: tauri::State<'_, std::sync::Arc<AppState>>,
     server: u8,
@@ -2183,6 +2550,32 @@ pub fn dns_set_server(
     address: String,
 ) -> Result<serde_json::Value, String> {
     crate::dns::set_server(&state, server, &protocol, &address)
+}
+
+#[tauri::command(async)]
+pub fn dns_custom_add(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    name: String,
+    protocol: String,
+    address: String,
+) -> Result<serde_json::Value, String> {
+    crate::dns::custom_add(&state, &name, &protocol, &address)
+}
+
+#[tauri::command(async)]
+pub fn dns_custom_update(
+    state: tauri::State<'_, std::sync::Arc<AppState>>,
+    id: u8,
+    name: String,
+    protocol: String,
+    address: String,
+) -> Result<serde_json::Value, String> {
+    crate::dns::custom_update(&state, id, &name, &protocol, &address)
+}
+
+#[tauri::command(async)]
+pub fn dns_custom_remove(state: tauri::State<'_, std::sync::Arc<AppState>>, id: u8) -> Result<serde_json::Value, String> {
+    crate::dns::custom_remove(&state, id)
 }
 
 #[tauri::command(async)]
@@ -2221,14 +2614,16 @@ pub fn dns_set_power(state: tauri::State<'_, std::sync::Arc<AppState>>, on: bool
     if crate::dns::set_power(&state, on)? {
         let tools = state.tools();
         crate::dns::power_action_started();
+        // тот же гейт, что у vpn_set_settings: выполняется только последний
+        // запрос, финальное состояние совпадает с последней настройкой
+        let gen = ads_toggle_next();
         std::thread::spawn(move || {
-            let msg = if on {
-                crate::adsdns::adsdns_start(&tools)
-            } else {
-                crate::adsdns::adsdns_stop(&tools)
-            };
-            crate::logging::log_add("adsdns", &msg);
-            crate::dns::power_action_finished();
+            ads_toggle_run(&tools, on, gen);
+            // маркер «запускается» снимаем, только если мы всё ещё последний:
+            // иначе он принадлежит более новому запросу
+            if ADS_GEN.load(Ordering::SeqCst) == gen {
+                crate::dns::power_action_finished();
+            }
         });
     }
     Ok(crate::dns::state_of(&state))
@@ -2237,4 +2632,10 @@ pub fn dns_set_power(state: tauri::State<'_, std::sync::Arc<AppState>>, on: bool
 #[tauri::command(async)]
 pub fn dns_compare() -> serde_json::Value {
     crate::dns::compare()
+}
+
+// Проверка одного сервера: короткий замер в том же формате строки, что у сравнения
+#[tauri::command(async)]
+pub fn dns_check_server(server: u8, protocol: String, address: String) -> serde_json::Value {
+    crate::dns::check_server(server, &protocol, &address)
 }

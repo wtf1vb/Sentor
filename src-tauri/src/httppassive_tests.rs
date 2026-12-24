@@ -502,3 +502,18 @@ fn journal_limit_clear_and_capture_status_follow_lifecycle() {
     capture_addresses_changed(&HashSet::new());
     assert_eq!(state_info().capture_interfaces, 0);
 }
+
+#[test]
+fn idle_recognized_keepalive_flow_is_evicted() {
+    let (_lock, _cleanup) = setup();
+    let mut observer = Observer::new();
+    connect(&mut observer, 100, 1000);
+    let flow = observer.flows.values_mut().next().unwrap();
+    // распознанное keep-alive соединение без активных запросов не должно
+    // висеть до FLOW_MAX и вытеснять живые потоки
+    flow.recognized = true;
+    assert!(flow.inflight.is_empty());
+    flow.last = Instant::now() - FLOW_IDLE - Duration::from_secs(1);
+    observer.cleanup();
+    assert!(observer.flows.is_empty());
+}

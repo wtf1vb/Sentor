@@ -5,11 +5,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RETAIN_DAYS: i64 = 62;
 const MAX_EVENTS: usize = 1000;
 const MAX_BUCKETS: usize = 250_000;
+const MAX_KNOWN_APPS: usize = 20_000; // имён приложений в базе «известных»
+// Полная запись истории дорога (клонирование всех вёдер под мьютексом), поэтому
+// между полными снапшотами изменения вёдер дописываются в журнал, а снапшот
+// делается редко: смена правил/событий, размер журнала или этот интервал.
+const JOURNAL_MAX: u64 = 16 * 1024 * 1024;
+const COMPACT_EVERY: Duration = Duration::from_secs(1800);
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -24,6 +30,8 @@ pub fn transport_app(name: &str) -> bool {
         | "wdtt-core" | "wdtt-wg" | "mitmdump" | "mitmproxy" | "mitmweb")
 }
 
+/// Дельта трафика за один тик сборщика. `down`/`up` — БАЙТЫ за тик (не
+/// байт/с): скорость получается делением на фактическую длительность тика.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Delta {
     pub app: String,
@@ -31,8 +39,8 @@ pub struct Delta {
     pub host: String,
     pub route: String,
     pub pid: u32,
-    pub down: u64,
-    pub up: u64,
+    pub down: u64, // байты за тик
+    pub up: u64,   // байты за тик
     pub connection: String,
 }
 
@@ -120,6 +128,10 @@ struct Disk {
     events: Vec<Event>,
     paused: bool,
     known_apps: HashSet<String>,
+    // Номер последней записи журнала, вошедшей в этот снапшот: строки журнала с
+    // меньшим или равным номером при загрузке пропускаются (иначе устаревшая
+    // строка журнала могла бы перезаписать более свежий снапшот).
+    seq: u64,
 }
 
 impl Default for Disk {
@@ -134,21 +146,30 @@ impl Default for Disk {
                 rule("volume", "Дневной расход", "volume", 5.0, 1, "warn", true),
                 rule("new", "Новое приложение в сети", "new", 1.0, 1, "info", true),
                 rule("route", "Напрямую при включённом VPN", "route", 1.0, 1, "high", false)],
-            paused: false, known_apps: HashSet::new() }
+            paused: false, known_apps: HashSet::new(), seq: 0 }
     }
 }
 
 #[derive(Clone)]
-struct Sample { t: u64, apps: Vec<Delta>, down: u64, up: u64 }
+struct Sample { t: u64, dt: u64, apps: Vec<Delta>, down: u64, up: u64 } // dt — секунд с прошлого сэмпла
 
 struct Monitor {
     disk: Disk,
     buckets: HashMap<String, Bucket>,
+    // Инкрементальные суммы (дата, час, приложение, маршрут) → байты: правило
+    // volume не перебирает все вёдра каждую секунду. Пересобирается из buckets.
+    totals: HashMap<(String, Option<u32>, String, String), u64>,
     samples: VecDeque<Sample>,
     sustained: HashMap<String, (u64, u64)>,
     route_seen: HashMap<String, HashSet<String>>,
     bootstrapped: bool,
-    dirty: bool,
+    // Изменённые с прошлой записи вёдра (ключи) и признак изменений вне вёдер:
+    // пока меняются только вёдра, пишем их в журнал, а не всю историю целиком.
+    pending: HashSet<String>,
+    meta_dirty: bool,
+    seq: u64, // номер последней строки журнала
+    journal: PathBuf,
+    last_compaction: Option<Instant>,
     file: PathBuf,
     error: Option<String>,
     running: bool,
@@ -165,12 +186,82 @@ fn date_hour(t: u64) -> (String, u32) {
     (local.format("%Y-%m-%d").to_string(), local.hour())
 }
 
+// Календарная дата N дней назад в ЛОКАЛЬНОМ поясе. Простое t - N*86400 неверно
+// в дни перехода на летнее/зимнее время (сутки бывают 23/25 часов и один
+// календарный день выпадает из недельной суммы).
+pub(crate) fn local_date_days_ago(t: u64, days: u64) -> String {
+    let local = Local.timestamp_opt(t as i64, 0).single().unwrap_or_else(Local::now);
+    local
+        .date_naive()
+        .checked_sub_signed(chrono::TimeDelta::days(days as i64))
+        .unwrap_or_else(|| local.date_naive())
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Разбиение интервала одного сэмпла `(t - span, t]` по календарным вёдрам
+/// графика: (индекс ведра, доля интервала). Тик сборщика может запаздывать и
+/// покрывать больше секунды, поэтому его байты нельзя целиком приписывать
+/// «секунде» с отметкой t — иначе график завышается пропорционально задержке.
+pub(crate) fn bucket_shares(t: u64, span_ms: u64, width: u64, now_bucket: u64, npts: u64) -> Vec<(usize, f64)> {
+    if width == 0 || npts == 0 {
+        return Vec::new();
+    }
+    let covered = span_ms.div_ceil(1000).max(1);
+    let share = 1.0 / covered as f64;
+    let mut out: Vec<(usize, f64)> = Vec::new();
+    // Начинаем не раньше окна графика: после долгой паузы (сон системы) тик
+    // может покрывать часы, и незачем перебирать секунды за пределами окна.
+    let window_start = now_bucket.saturating_sub(npts - 1) * width;
+    for s in (t + 1).saturating_sub(covered).max(window_start)..=t {
+        let b = s / width;
+        if b > now_bucket || now_bucket - b >= npts {
+            continue;
+        }
+        let idx = (npts - 1 - (now_bucket - b)) as usize;
+        match out.last_mut() {
+            Some(last) if last.0 == idx => last.1 += share,
+            _ => out.push((idx, share)),
+        }
+    }
+    out
+}
+
+/// Атомарная запись файла: временный файл рядом, sync, переименование.
+/// Сбой посреди записи не оставляет битый JSON на месте истории.
+pub(crate) fn write_atomic(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temp = file.with_extension("tmp");
+    use std::io::Write;
+    let mut target = std::fs::File::create(&temp)?;
+    target.write_all(bytes)?;
+    target.sync_all()?;
+    drop(target);
+    std::fs::rename(&temp, file)
+}
+
 impl Monitor {
     fn new(file: PathBuf) -> Self {
         let mut error = None;
         let disk = match std::fs::read_to_string(&file) {
             Ok(text) => match serde_json::from_str::<Disk>(&text) {
-                Ok(disk) => disk,
+                Ok(mut disk) => {
+                    // Частичный/старый файл: serde(default) даёт нули и пустые
+                    // правила («1970»). Чиним только старую схему, не затирая
+                    // осознанно удалённые правила в актуальном файле.
+                    if disk.version < 2 {
+                        let defaults = Disk::default();
+                        if disk.started_at == 0 { disk.started_at = defaults.started_at; }
+                        if disk.rules.is_empty() { disk.rules = defaults.rules; }
+                        disk.version = 2;
+                    }
+                    // Битые правила (NaN-порог, переполнение cooldown*1000) не
+                    // должны ломать оценку условий.
+                    disk.rules.retain(|r| r.validate().is_ok());
+                    disk
+                }
                 Err(e) => {
                     // Preserve an unreadable file before starting a fresh history.
                     let backup = file.with_extension(format!("unreadable-{}.json", now()));
@@ -181,19 +272,60 @@ impl Monitor {
             },
             Err(_) => Disk::default(),
         };
-        let mut monitor = Self { disk, buckets: HashMap::new(), samples: VecDeque::new(),
-            sustained: HashMap::new(), route_seen: HashMap::new(), bootstrapped: false, dirty: false, file, error, running: false,
-            vpn_active: false, latest_new: HashSet::new() };
+        let seq = disk.seq;
+        let journal = file.with_extension("journal");
+        let mut monitor = Self { disk, buckets: HashMap::new(), totals: HashMap::new(), samples: VecDeque::new(),
+            sustained: HashMap::new(), route_seen: HashMap::new(), bootstrapped: false,
+            pending: HashSet::new(), meta_dirty: false, seq, journal, last_compaction: None,
+            file, error, running: false, vpn_active: false, latest_new: HashSet::new() };
         for bucket in std::mem::take(&mut monitor.disk.buckets) {
             monitor.buckets.insert(key(&bucket), bucket);
         }
+        monitor.load_journal();
         monitor.prune(now());
+        monitor.rebuild_totals();
         monitor
     }
 
+    // Журнал между снапшотами: строки с номером больше seq снапшота (более
+    // старые уже в снапшоте). Битая/недописанная строка пропускается.
+    fn load_journal(&mut self) {
+        let Ok(text) = std::fs::read_to_string(&self.journal) else { return; };
+        let mut broken = 0usize;
+        let mut entries: Vec<JournalLine> = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() { continue; }
+            match serde_json::from_str::<JournalLine>(line) {
+                Ok(entry) if entry.s > self.seq => entries.push(entry),
+                Ok(_) => {}
+                Err(_) => broken += 1,
+            }
+        }
+        // Две порции могли дописаться в журнал не по порядку номеров (запись
+        // идёт вне мьютекса монитора): применяем строго по возрастанию seq,
+        // иначе более старая строка перезаписала бы свежую.
+        entries.sort_by_key(|e| e.s);
+        for entry in entries {
+            self.seq = self.seq.max(entry.s);
+            self.buckets.insert(key(&entry.b), entry.b);
+        }
+        if broken > 0 {
+            crate::logging::log_add("traffic", &format!("журнал истории: пропущено битых строк: {broken}"));
+        }
+    }
+
+    fn rebuild_totals(&mut self) {
+        self.totals.clear();
+        for b in self.buckets.values() {
+            *self.totals.entry((b.date.clone(), b.hour, app_key(&b.app), b.route.clone())).or_default()
+                += b.down.saturating_add(b.up);
+        }
+    }
+
     fn prune(&mut self, t: u64) {
-        let (oldest, _) = date_hour(t.saturating_sub(RETAIN_DAYS as u64 * 86400));
+        let oldest = local_date_days_ago(t, RETAIN_DAYS as u64);
         self.buckets.retain(|_, b| b.date >= oldest);
+        self.totals.retain(|k, _| k.0.as_str() >= oldest.as_str());
         while self.samples.front().is_some_and(|s| t.saturating_sub(s.t) > 3600) { self.samples.pop_front(); }
         if self.disk.events.len() > MAX_EVENTS { self.disk.events.drain(..self.disk.events.len() - MAX_EVENTS); }
     }
@@ -204,36 +336,73 @@ impl Monitor {
         let (date, hour) = date_hour(t);
         let mut apps: HashMap<(String, String, String, String), Delta> = HashMap::new();
         let mut new_apps = HashSet::new();
+        // Нужна перезапись только при реальном изменении сохраняемого
+        // состояния: строки от транспортных процессов и нулевые дельты не
+        // должны каждые 15 с помечать всю историю «грязной».
+        let events_before = self.disk.events.len();
         for delta in rows.into_iter().filter(|d| d.down + d.up > 0 && !transport_app(&d.app)) {
             let name = app_key(&delta.app);
-            if self.disk.known_apps.insert(name.clone()) && self.bootstrapped { new_apps.insert(name.clone()); }
+            if !self.disk.known_apps.contains(&name) && self.disk.known_apps.len() >= MAX_KNOWN_APPS {
+                // база «известных» ограничена по памяти; сброс пере-базирует её
+                // (одноразово возможны повторные события «новое приложение»)
+                self.disk.known_apps.clear();
+                self.meta_dirty = true;
+            }
+            if self.disk.known_apps.insert(name.clone()) {
+                self.meta_dirty = true;
+                if self.bootstrapped { new_apps.insert(name.clone()); }
+            }
             let mut bucket = Bucket { date: date.clone(), hour: Some(hour), app: delta.app.clone(), path: delta.path.clone(),
                 host: delta.host.clone(), route: delta.route.clone(), down: 0, up: 0, legacy: false };
             let mut bucket_key = key(&bucket);
-            if self.buckets.len() >= MAX_BUCKETS && !self.buckets.contains_key(&bucket_key) {
-                bucket.host = "Другие назначения".into(); bucket_key = key(&bucket);
+            if !self.buckets.contains_key(&bucket_key) {
+                if self.buckets.len() >= MAX_BUCKETS {
+                    bucket.host = "Другие назначения".into(); bucket_key = key(&bucket);
+                }
+                // Лимит мог остаться исчерпанным и после замены хоста: новое
+                // ведро не создаём (дельту всё равно учтём в сэмпле ниже).
+                if self.buckets.len() < MAX_BUCKETS || self.buckets.contains_key(&bucket_key) {
+                    self.buckets.insert(bucket_key.clone(), bucket);
+                }
             }
-            let entry = self.buckets.entry(bucket_key).or_insert(bucket);
-            entry.down = entry.down.saturating_add(delta.down); entry.up = entry.up.saturating_add(delta.up);
-            if entry.path.is_empty() { entry.path = delta.path.clone(); }
+            if let Some(entry) = self.buckets.get_mut(&bucket_key) {
+                entry.down = entry.down.saturating_add(delta.down); entry.up = entry.up.saturating_add(delta.up);
+                if entry.path.is_empty() { entry.path = delta.path.clone(); }
+                self.pending.insert(bucket_key.clone());
+                *self.totals.entry((date.clone(), Some(hour), name.clone(), delta.route.clone())).or_default()
+                    += delta.down.saturating_add(delta.up);
+            }
             let e = apps.entry((name, delta.route.clone(), delta.host.clone(), delta.connection.clone())).or_insert_with(|| Delta { down: 0, up: 0, ..delta.clone() });
             e.down = e.down.saturating_add(delta.down); e.up = e.up.saturating_add(delta.up);
         }
         self.bootstrapped = self.bootstrapped || running;
         self.latest_new = new_apps.clone();
-        let sample = Sample { t, apps: apps.into_values().collect(), down: physical_down, up: physical_up };
+        // Фактический интервал с прошлого измерения: тики сборщика могут
+        // запаздывать, и делить байты на «одну секунду» нельзя.
+        let dt = self.samples.back().map(|s| t.saturating_sub(s.t)).unwrap_or(1).clamp(1, 60);
+        let sample = Sample { t, dt, apps: apps.into_values().collect(), down: physical_down, up: physical_up };
         if !self.disk.paused && running { self.evaluate(&sample, &new_apps, vpn_active); }
         else { self.sustained.clear(); }
         self.samples.push_back(sample);
-        self.dirty = true;
+        self.meta_dirty = self.meta_dirty || self.disk.events.len() != events_before;
         self.prune(t);
     }
 
     fn volume(&self, rule: &Rule, t: u64) -> f64 {
         let (date, hour) = date_hour(t);
-        self.buckets.values().filter(|b| b.date == date && (rule.window == "day" || b.hour == Some(hour))
-            && (rule.app == "all" || app_key(&b.app) == app_key(&rule.app))
-            && (rule.source == "all" || b.route == rule.source)).map(|b| (b.down + b.up) as f64).sum::<f64>() / 1e9
+        let app = (rule.app != "all").then(|| app_key(&rule.app));
+        // Инкрементальные суммы вместо обхода всех вёдер на каждый тик.
+        self.totals
+            .iter()
+            .filter(|((d, h, a, route), _)| {
+                d == &date
+                    && (rule.window == "day" || h == &Some(hour))
+                    && app.as_ref().is_none_or(|want| a == want)
+                    && (rule.source == "all" || route == &rule.source)
+            })
+            .map(|(_, bytes)| *bytes as f64)
+            .sum::<f64>()
+            / 1e9
     }
 
     fn evaluate(&mut self, sample: &Sample, new_apps: &HashSet<String>, vpn_active: bool) {
@@ -241,7 +410,7 @@ impl Monitor {
             let candidates: Vec<&Delta> = sample.apps.iter().filter(|d|
                 (rule.app == "all" || app_key(&d.app) == app_key(&rule.app))
                 && (rule.source == "all" || d.route == rule.source)).collect();
-            let speed = candidates.iter().map(|d| d.down as f64 * 8.0 / 1e6).sum::<f64>();
+            let speed = candidates.iter().map(|d| d.down as f64).sum::<f64>() * 8.0 / sample.dt as f64 / 1e6;
             let mut duration = 1;
             let actual = match rule.kind.as_str() {
                 "speed" if speed >= rule.threshold => {
@@ -286,16 +455,18 @@ impl Monitor {
         let millis = t.saturating_mul(1000);
         if let Some(event) = self.disk.events.iter_mut().rev().find(|e| e.rule == *rule
             && app_key(&e.app) == app_key(&delta.app) && e.source == delta.route
-            && millis.saturating_sub(e.time) <= rule.cooldown * 1000) {
+            && millis.saturating_sub(e.time) <= rule.cooldown.saturating_mul(1000)) {
             // Continuous thresholds update at most once per ten seconds;
             // distinct new applications/connections always count.
             if matches!(rule.kind.as_str(), "speed" | "volume") && millis.saturating_sub(event.time) < 10_000 { return; }
+            self.meta_dirty = true;
             event.time = millis; event.actual = actual; event.duration = duration; event.count += 1;
             if event.snoozed_until.is_none_or(|until| until <= millis) { event.read = false; }
             event.occurrences.push(Occurrence { time: millis, actual });
             if event.occurrences.len() > 80 { event.occurrences.remove(0); }
             return;
         }
+        self.meta_dirty = true;
         self.disk.events.push(Event { id: uuid::Uuid::new_v4().to_string(), rule: rule.clone(), app: delta.app.clone(),
             path: delta.path.clone(), pid: delta.pid, host: delta.host.clone(), source: delta.route.clone(), time: millis,
             read: false, snoozed_until: None, actual, duration, count: 1,
@@ -303,7 +474,121 @@ impl Monitor {
     }
 
     fn export(&self) -> Disk {
-        Disk { buckets: self.buckets.values().cloned().collect(), ..self.disk.clone() }
+        Disk { buckets: self.buckets.values().cloned().collect(), seq: self.seq, ..self.disk.clone() }
+    }
+}
+
+/// Строка журнала: полное состояние одного ведра на момент записи.
+#[derive(Serialize, Deserialize)]
+struct JournalLine {
+    s: u64,
+    b: Bucket,
+}
+
+/// Подготовленная к записи порция истории.
+struct Flush {
+    file: PathBuf,
+    journal: PathBuf,
+    lines: Vec<JournalLine>,
+    snapshot: Option<Disk>, // Some → полная запись и очистка журнала
+    pending: HashSet<String>,
+    meta: bool,
+}
+
+impl Flush {
+    fn write(&self) -> Result<(), String> {
+        let _write = write_lock();
+        match &self.snapshot {
+            Some(disk) => {
+                write_snapshot(&self.file, disk)?;
+                // Все строки журнала вошли в снапшот (seq); если удалить файл
+                // не удалось, они всё равно будут пропущены при загрузке.
+                let _ = std::fs::remove_file(&self.journal);
+                Ok(())
+            }
+            None => append_journal(&self.journal, &self.lines),
+        }
+    }
+}
+
+fn write_lock() -> &'static Mutex<()> {
+    static WRITE: Mutex<()> = Mutex::new(());
+    &WRITE
+}
+
+fn append_journal(path: &std::path::Path, lines: &[JournalLine]) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if len > 0 {
+        // Недописанная при сбое строка не должна склеиться с новой.
+        f.seek(SeekFrom::Start(len - 1)).map_err(|e| e.to_string())?;
+        let mut last = [0u8; 1];
+        f.read_exact(&mut last).map_err(|e| e.to_string())?;
+        if last[0] != b'\n' {
+            f.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+    }
+    let mut buf = String::new();
+    for line in lines {
+        buf.push_str(&serde_json::to_string(line).map_err(|e| e.to_string())?);
+        buf.push('\n');
+    }
+    f.write_all(buf.as_bytes()).map_err(|e| e.to_string())?;
+    f.sync_data().map_err(|e| e.to_string())
+}
+
+impl Monitor {
+    /// Под мьютексом: решает, что писать — журнал дельт или полный снапшот.
+    fn prepare_flush(&mut self) -> Option<Flush> {
+        if self.pending.is_empty() && !self.meta_dirty {
+            return None;
+        }
+        let journal_bytes = std::fs::metadata(&self.journal).map(|m| m.len()).unwrap_or(0);
+        let compact = self.meta_dirty
+            || self.last_compaction.map(|at| at.elapsed() >= COMPACT_EVERY).unwrap_or(true)
+            || journal_bytes >= JOURNAL_MAX;
+        let pending = std::mem::take(&mut self.pending);
+        let meta = std::mem::replace(&mut self.meta_dirty, false);
+        let mut lines = Vec::new();
+        if compact {
+            self.last_compaction = Some(Instant::now());
+        } else {
+            for k in &pending {
+                if let Some(b) = self.buckets.get(k) {
+                    self.seq += 1;
+                    lines.push(JournalLine { s: self.seq, b: b.clone() });
+                }
+            }
+            if lines.is_empty() {
+                // Все изменённые вёдра уже обрезаны — писать нечего.
+                return None;
+            }
+        }
+        Some(Flush {
+            file: self.file.clone(),
+            journal: self.journal.clone(),
+            lines,
+            snapshot: compact.then(|| self.export()),
+            pending,
+            meta,
+        })
+    }
+
+    fn restore_flush(&mut self, flush: &Flush) {
+        self.pending.extend(flush.pending.iter().cloned());
+        self.meta_dirty = self.meta_dirty || flush.meta;
     }
 }
 
@@ -333,7 +618,9 @@ fn monitor() -> &'static Mutex<Monitor> {
                     }
                 }
             }
-            g.disk.imported = true; g.dirty = true;
+            g.disk.imported = true; g.meta_dirty = true;
+            // totals строились до импорта старых вёдер.
+            g.rebuild_totals();
         }
         Mutex::new(g)
     })
@@ -344,30 +631,46 @@ pub fn record(t: u64, rows: Vec<Delta>, down: u64, up: u64, vpn_active: bool, ru
 }
 
 pub fn persist() -> Result<(), String> {
-    static WRITE: Mutex<()> = Mutex::new(());
-    let _write = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let (file, disk) = {
+    let flush = {
         let mut g = monitor().lock().unwrap_or_else(|e| e.into_inner());
-        if !g.dirty { return Ok(()); }
-        g.dirty = false; (g.file.clone(), g.export())
+        match g.prepare_flush() {
+            Some(flush) => flush,
+            None => return Ok(()),
+        }
     };
-    let result = write_snapshot(&file, &disk);
+    let result = flush.write();
     let mut g = monitor().lock().unwrap_or_else(|e| e.into_inner());
-    match &result { Ok(()) => g.error = None, Err(e) => { g.dirty = true; g.error = Some(format!("История не сохранена: {e}")); } }
+    match &result {
+        Ok(()) => g.error = None,
+        Err(e) => {
+            g.restore_flush(&flush);
+            g.error = Some(format!("История не сохранена: {e}"));
+        }
+    }
     result
 }
 
+// Для редких пользовательских действий (правило, оповещение): запись идёт под
+// мьютексом монитора, поэтому параллельный record()/второй save_rule не могут
+// потеряться при откате, а файл не перезаписывается конкурентной записью.
+fn persist_locked(g: &mut Monitor) -> Result<(), String> {
+    let Some(flush) = g.prepare_flush() else { return Ok(()) };
+    match flush.write() {
+        Ok(()) => {
+            g.error = None;
+            Ok(())
+        }
+        Err(e) => {
+            g.restore_flush(&flush);
+            g.error = Some(format!("История не сохранена: {e}"));
+            Err(e)
+        }
+    }
+}
+
 fn write_snapshot(file: &std::path::Path, disk: &Disk) -> Result<(), String> {
-        if let Some(parent) = file.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        let temp = file.with_extension("tmp");
-        let bytes = serde_json::to_vec(&disk).map_err(|e| e.to_string())?;
-        use std::io::Write;
-        let mut target = std::fs::File::create(&temp).map_err(|e| e.to_string())?;
-        target.write_all(&bytes).map_err(|e| e.to_string())?;
-        target.sync_all().map_err(|e| e.to_string())?;
-        drop(target);
-        std::fs::rename(&temp, &file).map_err(|e| e.to_string())?;
-        Ok(())
+    let bytes = serde_json::to_vec(disk).map_err(|e| e.to_string())?;
+    write_atomic(file, &bytes).map_err(|e| e.to_string())
 }
 
 pub fn start() {
@@ -382,11 +685,22 @@ pub fn start() {
 pub struct Report { pub rows: Vec<Bucket>, pub started_at: u64, pub error: Option<String>, pub running: bool, pub today: String }
 
 pub fn report(days: u32) -> Report {
-    let g = monitor().lock().unwrap_or_else(|e| e.into_inner());
     let days = days.clamp(1, 30);
-    let (oldest, _) = date_hour(now().saturating_sub((days as u64 * 2 - 1) * 86400));
-    Report { rows: g.buckets.values().filter(|b| b.date >= oldest).cloned().collect(), started_at: g.disk.started_at,
-        error: g.error.clone(), running: g.running, today: date_hour(now()).0 }
+    let t = now();
+    // `days` календарных дней включая сегодня: раньше окно было вдвое шире
+    // ((days*2-1) суток), а вычитание 86400 ломалось на переходах DST.
+    let oldest = local_date_days_ago(t, days as u64 - 1);
+    // Копируем нужные строки под локом, собираем ответ без него.
+    let (rows, started_at, error, running) = {
+        let g = monitor().lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.buckets.values().filter(|b| b.date >= oldest).cloned().collect(),
+            g.disk.started_at,
+            g.error.clone(),
+            g.running,
+        )
+    };
+    Report { rows, started_at, error, running, today: date_hour(t).0 }
 }
 
 #[derive(Serialize)]
@@ -396,29 +710,51 @@ pub struct ChartPoint { pub ts: u64, pub down: f64, pub up: f64, pub apps: HashM
 pub struct ChartHost { pub app: String, pub host: String, pub route: String, pub pid: u32, pub down: f64, pub up: f64 }
 
 pub fn chart(range: &str, source: &str) -> Vec<ChartPoint> {
-    let span = match range { "15m" => 900, "1h" => 3600, _ => 300 };
+    let span = match range { "15m" => 900u64, "1h" => 3600, _ => 300 };
     let width = span / 60;
     let t = now();
-    let mut points: Vec<ChartPoint> = (0..60).map(|i| ChartPoint {
-        ts: t.saturating_sub((59 - i) * width), down: 0.0, up: 0.0, apps: HashMap::new(), hosts: Vec::new() }).collect();
-    let g = monitor().lock().unwrap_or_else(|e| e.into_inner());
-    for sample in &g.samples {
-        let age = t.saturating_sub(sample.t);
-        if age >= span { continue; }
-        let point = &mut points[(59 - age / width) as usize];
-        let factor = 8.0 / width as f64 / 1e6;
+    // Календарные вёдра: тогда последнее (текущее) действительно неполное.
+    let now_bucket = t / width;
+    let mut points: Vec<ChartPoint> = (0..60u64).map(|i| ChartPoint {
+        ts: now_bucket.saturating_sub(59 - i) * width, down: 0.0, up: 0.0, apps: HashMap::new(), hosts: Vec::new() }).collect();
+    // Последнее ведро неполное: нормируем на реально прошедшие секунды.
+    let widths: Vec<f64> = (0..60usize)
+        .map(|i| (if i == 59 { (t % width + 1).max(1) } else { width }) as f64)
+        .collect();
+    // Короткий снимок под локом: дальше только чтение копии.
+    let samples = {
+        let g = monitor().lock().unwrap_or_else(|e| e.into_inner());
+        g.samples.clone()
+    };
+    for sample in &samples {
+        // Тик покрывает sample.dt секунд: его байты распределяем по вёдрам,
+        // а не приписываем целиком секунде с отметкой t.
+        let parts = bucket_shares(sample.t, sample.dt.saturating_mul(1000), width, now_bucket, 60);
+        if parts.is_empty() { continue; }
         for delta in sample.apps.iter().filter(|d| source == "all" || d.route == source) {
-            let entry = point.apps.entry(delta.app.clone()).or_default();
-            entry.0 += delta.down as f64 * factor; entry.1 += delta.up as f64 * factor;
-            if let Some(host) = point.hosts.iter_mut().find(|h| h.app == delta.app && h.host == delta.host && h.route == delta.route) {
-                host.down += delta.down as f64 * factor; host.up += delta.up as f64 * factor;
-            } else {
-                point.hosts.push(ChartHost { app: delta.app.clone(), host: delta.host.clone(), route: delta.route.clone(),
-                    pid: delta.pid, down: delta.down as f64 * factor, up: delta.up as f64 * factor });
+            for (idx, share) in &parts {
+                let factor = 8.0 / widths[*idx] / 1e6;
+                let down = delta.down as f64 * share * factor;
+                let up = delta.up as f64 * share * factor;
+                let point = &mut points[*idx];
+                let entry = point.apps.entry(delta.app.clone()).or_default();
+                entry.0 += down; entry.1 += up;
+                if let Some(host) = point.hosts.iter_mut().find(|h| h.app == delta.app && h.host == delta.host && h.route == delta.route) {
+                    host.down += down; host.up += up;
+                } else {
+                    point.hosts.push(ChartHost { app: delta.app.clone(), host: delta.host.clone(), route: delta.route.clone(),
+                        pid: delta.pid, down, up });
+                }
+                if source != "all" { point.down += down; point.up += up; }
             }
-            if source != "all" { point.down += delta.down as f64 * factor; point.up += delta.up as f64 * factor; }
         }
-        if source == "all" { point.down += sample.down as f64 * factor; point.up += sample.up as f64 * factor; }
+        if source == "all" {
+            for (idx, share) in &parts {
+                let factor = 8.0 / widths[*idx] / 1e6;
+                points[*idx].down += sample.down as f64 * share * factor;
+                points[*idx].up += sample.up as f64 * share * factor;
+            }
+        }
     }
     points
 }
@@ -433,38 +769,59 @@ pub fn alerts() -> Alerts {
 
 pub fn save_rule(mut rule: Rule) -> Result<Alerts, String> {
     rule.validate()?;
-    {
-        let mut g = monitor().lock().unwrap_or_else(|e| e.into_inner());
-        if rule.id.is_empty() { rule.id = uuid::Uuid::new_v4().to_string(); }
-        g.sustained.remove(&rule.id);
-        g.route_seen.remove(&rule.id);
-        if let Some(existing) = g.disk.rules.iter_mut().find(|r| r.id == rule.id) { *existing = rule; }
-        else {
-            if g.disk.rules.len() >= 100 { return Err("Можно сохранить до 100 правил".into()); }
-            g.disk.rules.push(rule);
-        }
-        g.dirty = true;
+    let mut g = monitor().lock().unwrap_or_else(|e| e.into_inner());
+    // Запись и возможный откат идут под одним мьютексом: параллельный record()
+    // или второй save_rule не теряются.
+    let backup = (g.disk.clone(), g.sustained.clone(), g.route_seen.clone());
+    if rule.id.is_empty() { rule.id = uuid::Uuid::new_v4().to_string(); }
+    g.sustained.remove(&rule.id);
+    g.route_seen.remove(&rule.id);
+    if let Some(existing) = g.disk.rules.iter_mut().find(|r| r.id == rule.id) { *existing = rule; }
+    else {
+        if g.disk.rules.len() >= 100 { return Err("Можно сохранить до 100 правил".into()); }
+        g.disk.rules.push(rule);
     }
-    persist()?; Ok(alerts())
+    g.meta_dirty = true;
+    match persist_locked(&mut g) {
+        Ok(()) => { drop(g); Ok(alerts()) }
+        Err(e) => {
+            g.disk = backup.0;
+            g.sustained = backup.1;
+            g.route_seen = backup.2;
+            Err(e)
+        }
+    }
 }
 
 pub fn alert_action(action: &str, ids: &[String], value: bool) -> Result<Alerts, String> {
-    {
-        let mut g = monitor().lock().unwrap_or_else(|e| e.into_inner());
-        match action {
-            "pause" => { g.disk.paused = value; g.sustained.clear(); }
-            "delete_rule" => { g.disk.rules.retain(|r| !ids.contains(&r.id)); for id in ids { g.sustained.remove(id); g.route_seen.remove(id); } }
-            "read" | "snooze" => {
-                for event in g.disk.events.iter_mut().filter(|e| ids.contains(&e.id)) {
-                    if action == "read" { event.read = value; }
-                    else { event.snoozed_until = value.then(|| (now() + 3600) * 1000); if value { event.read = true; } }
-                }
-            }
-            _ => return Err("Неизвестное действие с оповещениями".into()),
+    let mut g = monitor().lock().unwrap_or_else(|e| e.into_inner());
+    let backup = (g.disk.clone(), g.sustained.clone(), g.route_seen.clone());
+    match action {
+        "pause" => { g.disk.paused = value; g.sustained.clear(); }
+        "delete_rule" => {
+            g.disk.rules.retain(|r| !ids.contains(&r.id));
+            // события удалённого правила больше не нужны
+            g.disk.events.retain(|e| !ids.contains(&e.rule.id));
+            for id in ids { g.sustained.remove(id); g.route_seen.remove(id); }
         }
-        g.dirty = true;
+        "read" | "snooze" => {
+            for event in g.disk.events.iter_mut().filter(|e| ids.contains(&e.id)) {
+                if action == "read" { event.read = value; }
+                else { event.snoozed_until = value.then(|| (now() + 3600) * 1000); if value { event.read = true; } }
+            }
+        }
+        _ => return Err("Неизвестное действие с оповещениями".into()),
     }
-    persist()?; Ok(alerts())
+    g.meta_dirty = true;
+    match persist_locked(&mut g) {
+        Ok(()) => { drop(g); Ok(alerts()) }
+        Err(e) => {
+            g.disk = backup.0;
+            g.sustained = backup.1;
+            g.route_seen = backup.2;
+            Err(e)
+        }
+    }
 }
 
 pub fn check_rule(id: &str) -> Result<String, String> {
@@ -477,7 +834,8 @@ pub fn check_rule(id: &str) -> Result<String, String> {
     match rule.kind.as_str() {
         "speed" => {
             let speed = sample.apps.iter().filter(|d| (rule.app == "all" || app_key(&rule.app) == app_key(&d.app))
-                && (rule.source == "all" || d.route == rule.source)).map(|d| d.down as f64 * 8.0 / 1e6).sum::<f64>();
+                && (rule.source == "all" || d.route == rule.source)).map(|d| d.down as f64).sum::<f64>()
+                * 8.0 / sample.dt as f64 / 1e6;
             let duration = g.sustained.get(id).map(|(start, _)| sample.t.saturating_sub(*start) + 1).unwrap_or(0);
             Ok(format!("Сейчас {:.2} Мбит/с; порог {:.2} Мбит/с. Выше порога {} из {} с.", speed, rule.threshold, duration, rule.duration))
         }

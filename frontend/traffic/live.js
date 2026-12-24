@@ -14,6 +14,13 @@ window.TrafficLive = (() => {
   }
   let busy = false, holdUntil = 0, settingsBusy = false, lastStatus = '', iconsBusy = false;
   const iconsAsked = new Set();
+  // btoa поверх String.fromCharCode(...bytes) падает с RangeError на больших
+  // иконках (лимит аргументов) — кодируем кусками.
+  function base64(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  }
   async function icons() {
     if (iconsBusy) return false;
     const paths = [...registry.values()].map(a => a.path).filter(p => p && !iconsAsked.has(p)).slice(0,12);
@@ -23,14 +30,29 @@ window.TrafficLive = (() => {
       const result = await call('TrafficIcons',paths);
       for (const application of registry.values()) {
         const bytes = result?.[application.path];
-        if (Array.isArray(bytes) && bytes.length) application.letter = `<img alt="" src="data:image/png;base64,${btoa(String.fromCharCode(...bytes))}">`;
+        if (Array.isArray(bytes) && bytes.length) application.letter = `<img alt="" src="data:image/png;base64,${base64(Uint8Array.from(bytes))}">`;
       }
       return true;
-    } catch { return false; } finally { iconsBusy = false; }
+    } catch (error) {
+      // неудачный запрос не должен навсегда «занимать» путь: иначе иконка не
+      // запросится никогда
+      paths.forEach(p => iconsAsked.delete(p));
+      console.warn('Иконки приложений недоступны:', error);
+      return false;
+    } finally { iconsBusy = false; }
   }
   const routes = { all: 'Вся система', vpn: 'VPN', direct: 'Напрямую', unknown: 'Не определён' };
-  function load(view) { try { return JSON.parse(localStorage.getItem(stateKey + view) || sessionStorage.getItem(stateKey + view) || '{}'); } catch { return {}; } }
-  function save(view, state) { try { localStorage.setItem(stateKey + view, JSON.stringify(state)); } catch {} }
+  function load(view) {
+    try {
+      // в хранилище может лежать "null"/массив/число от старой версии
+      const value = JSON.parse(localStorage.getItem(stateKey + view) || sessionStorage.getItem(stateKey + view) || '{}');
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    } catch { return {}; }
+  }
+  function save(view, state) {
+    try { localStorage.setItem(stateKey + view, JSON.stringify(state)); }
+    catch (error) { console.warn('Не удалось сохранить состояние вкладки:', error); }
+  }
   async function call(method, ...args) {
     const app = window.__SENTOR_TEST_API__ || window.parent?.go?.main?.App || window.go?.main?.App;
     if (typeof app?.[method] !== 'function') throw new Error('Нет связи с Sentor. Открой раздел «Трафик» в приложении.');
@@ -58,8 +80,24 @@ window.TrafficLive = (() => {
     value.subtitle = value.path || (value.pid ? `PID ${value.pid}` : 'Сетевое приложение');
     return value;
   }
-  function apps(names, allowEmpty = true) {
+  function apps(names, allowEmpty = true, prune = names.length > 0) {
     for (const item of names) { if (typeof item === 'string') app(item); else if (item?.app || item?.name) app(item.app || item.name, { path: item.path || '', pid: item.pid || 0, host: item.host || item.domain || '' }); }
+    // Реестр живёт всю страницу: при большом числе приложений оставляем только
+    // те, что есть в этом снимке, и забываем уже неактуальные пути иконок.
+    // Пустой список по умолчанию НЕ считается полным снимком: вызывающий код
+    // нередко просит apps([]) просто чтобы получить текущий реестр, и раньше
+    // это стирало все приложения (>200). Полный снимок, даже пустой, передаётся
+    // явно третьим аргументом (prune=true).
+    if (prune && registry.size > 200) {
+      const present = new Set();
+      for (const item of names) {
+        if (typeof item === 'string') present.add(id(item));
+        else if (item?.app || item?.name) present.add(id(item.app || item.name));
+      }
+      for (const appId of [...registry.keys()]) if (!present.has(appId)) registry.delete(appId);
+      const paths = new Set([...registry.values()].map(a => a.path).filter(Boolean));
+      for (const path of [...iconsAsked]) if (!paths.has(path)) iconsAsked.delete(path);
+    }
     const result = [...registry.values()].sort((a,b) => a.name.localeCompare(b.name, 'ru'));
     if (!result.length && allowEmpty) return [app('Нет данных', { placeholder: true, title: 'Ожидание трафика' })];
     return result.filter(a => !a.placeholder || registry.size === 1);
@@ -189,11 +227,16 @@ window.TrafficLive = (() => {
           else if (action === 'clear') await call('HttpDebugClear');
           else if (action === 'firewall_on' || action === 'firewall_off') {
             const result = await call('HttpDebugFirewall', action === 'firewall_on');
-            await renderSettings(); document.getElementById('capture-error').textContent = result; return;
+            await renderSettings(); const target = document.getElementById('capture-error');
+            if (target) target.textContent = result; else console.warn(result); return;
           }
           else await call('HttpDebugHttps', action);
           await renderSettings();
-        } catch (error) { document.getElementById('capture-error').textContent = String(error); }
+        } catch (error) {
+          // renderSettings мог заменить содержимое диалога текстом ошибки
+          const target = document.getElementById('capture-error');
+          if (target) target.textContent = String(error); else console.warn(error);
+        }
         finally { settingsBusy = false; dialog.querySelectorAll('[data-action]').forEach(b => b.disabled = false); }
       });
     }

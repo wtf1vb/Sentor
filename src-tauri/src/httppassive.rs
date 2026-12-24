@@ -6,6 +6,7 @@ use hyper::{Method, Uri};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,12 @@ const REORDER_MAX: usize = 32;
 const REORDER_BYTES_MAX: usize = 131072;
 const FLOW_IDLE: Duration = Duration::from_secs(120);
 const GAP_TIMEOUT: Duration = Duration::from_secs(3);
+
+// Зеркало journal.recording/generation для горячего пути: observe() вызывается
+// на каждый принятый пакет, а глобальный мьютекс журнала на пакет сериализовал
+// захват с UI-потоками. Значения обновляются под тем же мьютексом в start/stop.
+static RECORDING: AtomicBool = AtomicBool::new(true);
+static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
 pub(crate) static TEST_JOURNAL_LOCK: Mutex<()> = Mutex::new(());
@@ -100,6 +107,8 @@ pub fn start() -> Result<StateInfo, String> {
         journal.generation += 1;
         journal.revision += 1;
     }
+    GENERATION.store(journal.generation, Ordering::Release);
+    RECORDING.store(true, Ordering::Release);
     drop(journal);
     Ok(state_info())
 }
@@ -124,6 +133,8 @@ pub fn stop() -> StateInfo {
         }
         journal.revision += 1;
     }
+    RECORDING.store(false, Ordering::Release);
+    GENERATION.store(journal.generation, Ordering::Release);
     drop(journal);
     state_info()
 }
@@ -199,8 +210,7 @@ pub(crate) fn capture_addresses_changed(available: &HashSet<Ipv4Addr>) {
 }
 
 fn generation() -> Option<u64> {
-    let journal = journal().lock().unwrap_or_else(|e| e.into_inner());
-    journal.recording.then_some(journal.generation)
+    RECORDING.load(Ordering::Acquire).then(|| GENERATION.load(Ordering::Acquire))
 }
 
 pub(crate) fn recording_generation() -> Option<u64> { generation() }
@@ -568,10 +578,12 @@ impl Observer {
             self.generation = current;
         }
         self.flows.retain(|_, flow| {
-            if flow.last.elapsed() > FLOW_IDLE
-                && (flow.disabled || !flow.inflight.is_empty() || !flow.recognized)
-            {
-                flow.partial("Истекло время ожидания новых пакетов");
+            if flow.last.elapsed() > FLOW_IDLE {
+                // keep-alive поток без активных запросов тоже не держим вечно:
+                // иначе карта заполняется до FLOW_MAX и вытесняет живые
+                if flow.disabled || !flow.inflight.is_empty() || !flow.recognized {
+                    flow.partial("Истекло время ожидания новых пакетов");
+                }
                 return false;
             }
             if flow.client.gap_expired() || flow.server.gap_expired() {

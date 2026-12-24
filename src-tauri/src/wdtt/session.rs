@@ -424,9 +424,8 @@ pub fn run_session(
         session_id, turn_addr
     ));
 
-    // allocateGate — темп Allocate-попыток (интервал 100 мс).
-    tp.allocate_gate.wait();
-    if cancel.load(Ordering::Relaxed) {
+    // allocateGate — темп Allocate-попыток (интервал 100 мс), прерываемый отменой.
+    if !tp.allocate_gate.wait_cancelable(cancel) || cancel.load(Ordering::Relaxed) {
         return (
             false,
             Some(SessionError::new(

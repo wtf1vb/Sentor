@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="refresh" content="{{REFRESH}}">
+<title>Домен разрешён — {{DOMAIN}} · Sentor DNS</title>
+<style>
+:root{color-scheme:dark;--bg:#0e1018;--card:#161924;--text:#f4f5fc;--secondary:#c3c7d9;--muted:#9ba2bb;--green:#50ddb4;--glow:#a98aff26;--shadow:0 12px 50px #0005}
+@media (prefers-color-scheme:light){:root{color-scheme:light;--bg:#f3f4fb;--card:#fff;--text:#181b32;--secondary:#42465e;--muted:#60677e;--green:#008961;--glow:#8957ff1f;--shadow:0 14px 54px #47306920}}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;color:var(--text);-webkit-font-smoothing:antialiased;
+  background:radial-gradient(70% 55% at 50% -10%,var(--glow),transparent 70%) var(--bg);
+  min-height:100vh;display:grid;place-items:center;padding:24px}
+.wrap{width:100%;max-width:560px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px;box-shadow:var(--shadow)}
+.brand{display:inline-flex;align-items:center;gap:10px;font-size:13px;font-weight:600;color:var(--secondary);margin-bottom:20px}
+.mark{height:36px;width:36px;border-radius:11px;display:inline-grid;place-items:center;background:color-mix(in srgb,var(--green) 14%,transparent);color:var(--green);flex:none}
+.mark svg{width:21px;height:21px}
+h1{margin:0 0 8px;font-size:24px;line-height:1.25;font-weight:650;letter-spacing:-.01em}
+.lead{margin:0;color:var(--secondary);font-size:15px;line-height:1.55}
+.host{color:var(--text);font-weight:600;overflow-wrap:anywhere}
+.hint{margin:14px 0 0;font-size:12.5px;line-height:1.55;color:var(--muted)}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <section class="card">
+    <p class="brand"><span class="mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5.2c0 4.4-2.9 7.3-7 8.8-4.1-1.5-7-4.4-7-8.8V6l7-3z"/><path d="m8.3 12.2 2.6 2.6 4.8-5"/></svg>
+    </span>Sentor DNS</p>
+    <h1>Домен разрешён</h1>
+    <p class="lead"><b class="host">{{DOMAIN}}</b> больше не блокируется. Открываю сайт…</p>
+    <p class="hint">Браузер ещё помнит прежний ответ DNS — это займёт несколько секунд.</p>
+  </section>
+</main>
+</body>
+</html>

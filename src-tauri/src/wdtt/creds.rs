@@ -234,10 +234,16 @@ pub(crate) fn parse_vkcalls_turn_addresses(resp: &Value) -> Vec<String> {
         };
         let clean = s.split('?').next().unwrap_or(s);
         let mut addr = clean.to_string();
-        for p in ["turns:", "turn:", "stuns:", "stun:"] {
-            // stun: тоже приходит в urls — без среза префикса уезжал
-            // «stun:host:port» и dial фейлился
-            if addr.to_lowercase().starts_with(p) {
+        let lower = addr.to_lowercase();
+        // stun: тоже приходит в urls, но STUN — не TURN-релей: выбранный как
+        // релей адрес даёт гарантированный отказ, бан на 5 минут и потерю
+        // воркера. Пропускаем, а не срезаем префикс и не кладём в список.
+        if lower.starts_with("stun:") || lower.starts_with("stuns:") {
+            log_add("wdtt", &format!("[VKCalls] turn_server.urls[{}]={} (stun, skipped)", i, addr));
+            continue;
+        }
+        for p in ["turns:", "turn:"] {
+            if lower.starts_with(p) {
                 addr = addr[p.len()..].to_string();
                 break;
             }
@@ -277,12 +283,15 @@ pub(crate) fn vk_calls_api_error(resp: &Value) -> Option<WdttError> {
 }
 
 pub(crate) fn vk_calls_ok_error(resp: &Value) -> Option<WdttError> {
-    let code = resp.get("error_code").and_then(|v| v.as_f64())?;
-    if code == 0.0 {
+    // error_code может прийти строкой ("500"): as_f64() давал None, и ошибка
+    // молча считалась успехом (дальше падение с вводящим в заблуждение
+    // «parse username»). vk_error_code разбирает и числа, и строки.
+    let code = super::vk::vk_error_code(resp.get("error_code").unwrap_or(&Value::Null));
+    if code == 0 {
         return None;
     }
     let msg = resp.get("error_msg").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    Some(WdttError::OKApi { code: code as i32, message: msg })
+    Some(WdttError::OKApi { code, message: msg })
 }
 
 pub(crate) fn truncate_vkcalls_log(s: &str, n: usize) -> String {
@@ -704,7 +713,8 @@ mod tests {
             }
         });
         let addrs = parse_vkcalls_turn_addresses(&resp);
-        assert_eq!(addrs, vec!["turn-1.vk.com:3478", "turn-2.vk.com:5349", "stun.vk.com:3478"]);
+        // stun: в список TURN-релеев НЕ попадает (не релей)
+        assert_eq!(addrs, vec!["turn-1.vk.com:3478", "turn-2.vk.com:5349"]);
         assert!(parse_vkcalls_turn_addresses(&json!({})).is_empty());
     }
 
@@ -717,6 +727,11 @@ mod tests {
                 assert_eq!(code, 500);
                 assert_eq!(message, "internal");
             }
+            other => panic!("unexpected: {:?}", other),
+        }
+        // строковый error_code больше не считается успехом
+        match vk_calls_ok_error(&json!({"error_code": "500", "error_msg": "internal"})) {
+            Some(WdttError::OKApi { code, .. }) => assert_eq!(code, 500),
             other => panic!("unexpected: {:?}", other),
         }
     }

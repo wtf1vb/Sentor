@@ -1,6 +1,6 @@
 // Upstream transports for Sentor DNS: plain UDP/TCP, DoH (RFC 8484 over HTTP/1.1)
 // and DoT, bootstrap for custom hostnames and a per-upstream circuit breaker.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::Path;
@@ -14,6 +14,10 @@ use crate::dnsconfig::{parse_target, Profile, Protocol, Target};
 // Бюджет у апстрима один на всё: поиск адресов и каждую его попытку по любому
 // из адресов — недоступный сервер с несколькими адресами стоит один таймаут
 const ATTEMPT: Duration = Duration::from_secs(4);
+// Общий бюджет на всю цепочку апстримов: без него каждый следующий сервер
+// получал бы свои 4 с и запрос с шестью серверами ждал бы больше 20 с.
+// Хватает на выбранный сервер и резерв, но не на перебор всей цепочки
+const CHAIN_BUDGET: Duration = Duration::from_secs(8);
 const CONNECT: Duration = Duration::from_secs(3);
 const UDP_WAIT: Duration = Duration::from_millis(1200);
 const PROBE: Duration = Duration::from_secs(6);
@@ -22,6 +26,8 @@ const POOL_IDLE: Duration = Duration::from_secs(25);
 const POOL_SIZE: usize = 4;
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(600);
 const BOOTSTRAP_NEGATIVE: Duration = Duration::from_secs(30);
+// сколько помним сбой апстрима после истечения пропуска: дальше ему нечего расти
+const PENALTY_KEEP: Duration = Duration::from_secs(600);
 const NOTES_MAX: usize = 100;
 
 pub const BOOTSTRAP_SERVERS: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))];
@@ -90,6 +96,39 @@ pub fn build_query(id: u16, domain: &str, qtype: u16) -> Vec<u8> {
     packet.extend_from_slice(&qtype.to_be_bytes());
     packet.extend_from_slice(&[0, 1]);
     packet
+}
+
+// То же, но невалидное имя — ошибка, а не молча выброшенная метка: build_query
+// из «a..b» или метки длиннее 63 байт делал запрос к другому имени.
+// Прежняя сигнатура build_query остаётся для внешних вызовов с проверенными именами.
+pub fn try_build_query(id: u16, domain: &str, qtype: u16) -> Result<Vec<u8>, String> {
+    let name = domain.trim_end_matches('.');
+    let mut total = 1usize; // корневая метка
+    if !name.is_empty() {
+        for label in name.split('.') {
+            if label.is_empty() {
+                return Err(format!("пустая метка в имени «{}»", domain));
+            }
+            if label.len() > 63 {
+                return Err(format!("метка длиннее 63 байт в имени «{}»", domain));
+            }
+            total += label.len() + 1;
+            if total > 255 {
+                return Err(format!("имя длиннее 255 байт: «{}»", domain));
+            }
+        }
+    }
+    let mut packet = Vec::with_capacity(17 + name.len());
+    packet.extend_from_slice(&id.to_be_bytes());
+    packet.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.').filter(|label| !label.is_empty()) {
+        packet.push(label.len() as u8);
+        packet.extend_from_slice(label.as_bytes());
+    }
+    packet.push(0);
+    packet.extend_from_slice(&qtype.to_be_bytes());
+    packet.extend_from_slice(&[0, 1]);
+    Ok(packet)
 }
 
 pub fn query_id(packet: &[u8]) -> Option<u16> {
@@ -227,11 +266,38 @@ pub fn address_answers(packet: &[u8]) -> Vec<IpAddr> {
 
 fn check_response(query: &[u8], response: Vec<u8>) -> Result<Vec<u8>, String> {
     let want = query_id(query).ok_or("пустой запрос")?;
-    match query_id(&response) {
-        Some(id) if id == want && response[2] & 0x80 != 0 => Ok(response),
-        Some(_) => Err("ответ с чужим идентификатором".into()),
-        None => Err("пустой ответ".into()),
+    let Some(id) = query_id(&response) else {
+        return Err("пустой ответ".into());
+    };
+    if id != want {
+        return Err("ответ с чужим идентификатором".into());
     }
+    if response[2] & 0x80 == 0 {
+        return Err("ответ без флага QR".into());
+    }
+    // NOERROR и NXDOMAIN — настоящие ответы; SERVFAIL/REFUSED/FORMERR значат,
+    // что этот апстрим не смог ответить, и цепочка пробует следующий
+    let rcode = response[3] & 0x0F;
+    if rcode != 0 && rcode != 3 {
+        return Err(format!("сервер ответил ошибкой {}", rcode));
+    }
+    // Секция вопроса должна совпадать с запросом: иначе это ответ на чужое имя.
+    // QDCOUNT=0 не принимаем: мы всегда шлём один вопрос, и ответ без него не
+    // доказывает, что это ответ именно на наш запрос.
+    if u16::from_be_bytes([response[4], response[5]]) == 0 {
+        return Err("ответ без секции вопроса".into());
+    }
+    {
+        let (wanted, wanted_at) = read_name(query, 12).ok_or("в запросе нет имени")?;
+        let (answered, answered_at) = read_name(&response, 12).ok_or("в ответе нет имени")?;
+        if wanted != answered {
+            return Err(format!("ответ на другое имя: {} вместо {}", answered, wanted));
+        }
+        if query.get(wanted_at..wanted_at + 4) != response.get(answered_at..answered_at + 4) {
+            return Err("ответ на другой тип или класс вопроса".into());
+        }
+    }
+    Ok(response)
 }
 
 // Причина сбоя целиком: HTTP-клиент говорит общими словами («error sending
@@ -267,7 +333,14 @@ fn plain_udp(addr: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec<u8
         }
         sock.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
         match sock.recv_from(&mut buffer) {
-            Ok((n, peer)) if peer == addr && n >= 12 => return check_response(query, buffer[..n].to_vec()),
+            Ok((n, peer)) if peer == addr && n >= 12 => {
+                // Датаграмма ровно в размер буфера могла быть усечена без флага TC:
+                // такой ответ не принимаем, а plain() повторит запрос по TCP
+                if n == buffer.len() {
+                    return Err(format!("UDP {}: ответ {} байт мог быть усечён", addr, n));
+                }
+                return check_response(query, buffer[..n].to_vec());
+            }
             Ok(_) => continue,
             Err(e) => return Err(format!("UDP {}: {}", addr, e)),
         }
@@ -283,7 +356,8 @@ fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>, String> {
 }
 
 fn write_frame(stream: &mut impl Write, frame: &[u8]) -> Result<(), String> {
-    stream.write_all(&(frame.len() as u16).to_be_bytes()).map_err(|e| e.to_string())?;
+    let length = u16::try_from(frame.len()).map_err(|_| format!("кадр {} байт не помещается в 16 бит", frame.len()))?;
+    stream.write_all(&length.to_be_bytes()).map_err(|e| e.to_string())?;
     stream.write_all(frame).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())
 }
@@ -400,33 +474,36 @@ fn doh_client(target: &Target, ips: &[IpAddr], pool: usize) -> Result<reqwest::b
 
 // ---------- цепочка апстримов профиля ----------
 
-fn usable_ip(text: &str) -> Option<IpAddr> {
-    let ip = text.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-        return None;
+// Годный для запроса адрес: не петля, не «пусто», не широковещательный и не
+// multicast. IPv4-в-IPv6 (::ffff:127.0.0.1) проверяется как IPv4.
+fn usable_addr(ip: IpAddr) -> bool {
+    let probe = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(_) => ip,
+    };
+    if probe.is_loopback() || probe.is_unspecified() || probe.is_multicast() {
+        return false;
     }
-    Some(ip)
+    !matches!(probe, IpAddr::V4(v4) if v4.is_broadcast())
 }
 
-// Исходные DNS адаптеров из бэкапа (адрес вида «ip:53»), как в прежнем блокировщике
+fn usable_ip(text: &str) -> Option<IpAddr> {
+    let ip = text.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+    usable_addr(ip).then_some(ip)
+}
+
+// Исходные DNS адаптеров из бэкапа (адрес вида «ip:53»), как в прежнем блокировщике.
+// Формат бэкапа разбирает adsdns: текущий файл — объект с версией и контрольной
+// суммой, старый — голый массив записей; оба читаются одинаково.
 pub fn backup_dns(tools: &Path) -> Vec<String> {
-    #[derive(serde::Deserialize)]
-    struct Adapter {
-        #[serde(default)]
-        dns: Vec<String>,
-    }
-    let data = std::fs::read(crate::paths::adsdns_backup_file(tools)).ok();
-    let list = data.and_then(|d| serde_json::from_slice::<Vec<Adapter>>(&d).ok()).unwrap_or_default();
     let mut out = Vec::new();
-    for adapter in list {
-        for entry in adapter.dns {
-            if entry.starts_with("fe80") || entry.starts_with("169.254") || usable_ip(&entry).is_none() {
-                continue;
-            }
-            let server = if entry.contains(':') { format!("[{}]:53", entry) } else { format!("{}:53", entry) };
-            if !out.contains(&server) {
-                out.push(server);
-            }
+    for entry in crate::adsdns::backup_servers(tools) {
+        if entry.starts_with("fe80") || entry.starts_with("169.254") || usable_ip(&entry).is_none() {
+            continue;
+        }
+        let server = if entry.contains(':') { format!("[{}]:53", entry) } else { format!("{}:53", entry) };
+        if !out.contains(&server) {
+            out.push(server);
         }
     }
     out
@@ -459,7 +536,7 @@ pub fn upstreams(profile: &Profile, original: &[String]) -> Vec<Upstream> {
         // исходные DNS адаптеров приходят адресами «ip:53» / «[ipv6]:53»
         let Ok(addr) = server.parse::<SocketAddr>() else { continue };
         let ip = addr.ip();
-        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        if !usable_addr(ip) {
             continue;
         }
         out.push(Upstream { label: format!("dns:исходный {}", ip), transport: Transport::Plain, target: plain_target(ip.to_string(), Some(ip)), tier: 3 });
@@ -473,6 +550,8 @@ pub fn upstreams(profile: &Profile, original: &[String]) -> Vec<Upstream> {
 struct Failure {
     count: u32,
     skip_until: Option<Instant>,
+    // когда случился последний сбой: старые записи вытесняются
+    at: Option<Instant>,
 }
 
 pub struct Exchanger {
@@ -513,37 +592,56 @@ impl Exchanger {
     }
 
     // Адреса сервера: из таблицы провайдера, из адреса или через обычный DNS
-    // (1.1.1.1 → 8.8.8.8), чтобы не зависеть от системного резолвера — он указывает на нас
-    fn resolve(&self, target: &Target) -> Vec<IpAddr> {
-        let mut ips = target.ips.clone();
-        if ips.is_empty() {
+    // (1.1.1.1 → 8.8.8.8), чтобы не зависеть от системного резолвера — он указывает на нас.
+    // Сетевой поиск идёт без замка кэша: иначе все параллельные запросы ждали бы
+    // один bootstrap.
+    fn resolve(&self, target: &Target, deadline: Instant) -> Vec<IpAddr> {
+        // Адрес собственного слушателя резолвера (127.0.0.1:53/[::1]:53) как
+        // апстрим дал бы петлю: запрос уходит сам себе и рекурсивно плодит
+        // потоки до MAX_IN_FLIGHT. Локальные тестовые серверы на других портах
+        // остаются разрешены.
+        let self_resolver = |ip: IpAddr| {
+            // IPv4-mapped ::ffff:127.0.0.1 тоже ведёт на наш IPv4-слушатель
+            let probe = match ip {
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+                IpAddr::V4(_) => ip,
+            };
+            target.port == 53 && probe.is_loopback()
+        };
+        let had_ips = !target.ips.is_empty();
+        let mut ips: Vec<IpAddr> = target.ips.iter().copied().filter(|ip| !self_resolver(*ip)).collect();
+        // Если известные адреса оказались своими, имя заново не разрешаем:
+        // bootstrap вернул бы тот же петлевой адрес
+        if ips.is_empty() && !had_ips {
             if let Ok(ip) = target.host.parse::<IpAddr>() {
-                ips.push(ip);
+                if !self_resolver(ip) {
+                    ips.push(ip);
+                }
             } else {
-                let mut cache = self.bootstrap.lock().unwrap_or_else(|e| e.into_inner());
-                // неудачный поиск тоже запоминается, но ненадолго
-                let fresh = |(at, found): &&(Instant, Vec<IpAddr>)| {
-                    at.elapsed() < if found.is_empty() { BOOTSTRAP_NEGATIVE } else { BOOTSTRAP_TTL }
+                let cached = {
+                    let mut cache = self.bootstrap.lock().unwrap_or_else(|e| e.into_inner());
+                    // старые записи (и удачные, и неудачные) не копятся
+                    cache.retain(|_, (at, found)| {
+                        at.elapsed() < if found.is_empty() { BOOTSTRAP_NEGATIVE } else { BOOTSTRAP_TTL }
+                    });
+                    cache.get(&target.host).map(|(_, found)| found.clone())
                 };
-                let known = cache.get(&target.host).filter(fresh).map(|(_, found)| found.clone());
-                ips = match known {
+                ips = match cached {
                     Some(found) => found,
                     None => {
-                        let mut found = Vec::new();
-                        for qtype in [1u16, 28u16] {
-                            for server in BOOTSTRAP_SERVERS {
-                                let query = build_query(0x5eed, &target.host, qtype);
-                                if let Ok(response) = plain_udp(SocketAddr::new(server, 53), &query, UDP_WAIT) {
-                                    for ip in address_answers(&response) {
-                                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !found.contains(&ip) {
-                                            found.push(ip);
-                                        }
-                                    }
+                        let found = self.bootstrap_lookup(&target.host, deadline);
+                        let mut cache = self.bootstrap.lock().unwrap_or_else(|e| e.into_inner());
+                        // Пока шёл поиск, другой поток мог уже заполнить кэш
+                        match cache.get(&target.host) {
+                            Some((_, known)) if !known.is_empty() || found.is_empty() => known.clone(),
+                            _ => {
+                                // Таймаут бюджета не запоминаем как «имени нет»
+                                if !found.is_empty() || Instant::now() < deadline {
+                                    cache.insert(target.host.clone(), (Instant::now(), found.clone()));
                                 }
+                                found
                             }
                         }
-                        cache.insert(target.host.clone(), (Instant::now(), found.clone()));
-                        found
                     }
                 };
             }
@@ -558,14 +656,41 @@ impl Exchanger {
         ips
     }
 
+    // Поиск адреса имени через публичные серверы: каждая попытка берёт только
+    // остаток общего бюджета, поэтому bootstrap не растягивает запрос.
+    fn bootstrap_lookup(&self, host: &str, deadline: Instant) -> Vec<IpAddr> {
+        let mut found = Vec::new();
+        for qtype in [1u16, 28u16] {
+            for server in BOOTSTRAP_SERVERS {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return found;
+                }
+                let Ok(query) = try_build_query(0x5eed, host, qtype) else { return found };
+                if let Ok(response) = plain_udp(SocketAddr::new(server, 53), &query, left.min(UDP_WAIT)) {
+                    for ip in address_answers(&response) {
+                        if usable_addr(ip) && !found.contains(&ip) {
+                            found.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
     // Бюджет у всего апстрима один — на поиск адресов и все его адреса вместе:
     // недоступный сервер с двумя-тремя адресами задерживает запрос на один
     // таймаут, а не на несколько
     fn try_one(&self, up: &Upstream, query: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
         let deadline = Instant::now() + timeout;
-        let ips = self.resolve(&up.target);
+        let ips = self.resolve(&up.target, deadline);
         if ips.is_empty() {
             return Err(format!("адрес {} не разрешается", up.target.host));
+        }
+        // Bootstrap мог съесть весь бюджет
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(format!("{}: время на поиск адреса вышло", up.target.host));
         }
         if up.transport == Transport::Doh {
             let client = self.doh(&up.key(), &up.target, &ips)?;
@@ -621,13 +746,23 @@ impl Exchanger {
 
     fn doh(&self, key: &str, target: &Target, ips: &[IpAddr]) -> Result<Arc<reqwest::blocking::Client>, String> {
         let sockets = doh_sockets(target, ips);
+        // быстрая проверка под коротким замком
+        let known = {
+            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            clients.get(key).filter(|(known, _)| *known == sockets).map(|(_, client)| client.clone())
+        };
+        if let Some(client) = known {
+            return Ok(client);
+        }
+        // Сборка клиента (адреса, TLS) может быть небыстрой — без общего замка
+        let client = Arc::new(doh_client(target, ips, self.pool)?);
         let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((known, client)) = clients.get(key) {
+        // повторная проверка: другой поток мог собрать клиент, пока мы строили свой
+        if let Some((known, existing)) = clients.get(key) {
             if *known == sockets {
-                return Ok(client.clone());
+                return Ok(existing.clone());
             }
         }
-        let client = Arc::new(doh_client(target, ips, self.pool)?);
         clients.insert(key.to_string(), (sockets, client.clone()));
         Ok(client)
     }
@@ -648,11 +783,20 @@ impl Exchanger {
         let left = || deadline.saturating_duration_since(Instant::now());
         let overdue = || format!("TLS {}: время вышло", host);
         let mut conn = match idle {
-            Some(mut conn) => match conn.exchange(query) {
-                Ok(response) => return Ok(Self::park(&pool, conn, response)),
-                Err(_) if left().is_zero() => return Err(overdue()),
-                Err(_) => DotConn::connect(addr, host, left())?,
-            },
+            Some(mut conn) => {
+                // из пула соединение приходит со старыми таймаутами — ставим остаток бюджета
+                let budget = left();
+                if budget.is_zero() {
+                    return Err(overdue());
+                }
+                conn.stream.sock.set_read_timeout(Some(budget)).map_err(|e| e.to_string())?;
+                conn.stream.sock.set_write_timeout(Some(budget)).map_err(|e| e.to_string())?;
+                match conn.exchange(query) {
+                    Ok(response) => return Ok(self.park(&pool, conn, response)),
+                    Err(_) if left().is_zero() => return Err(overdue()),
+                    Err(_) => DotConn::connect(addr, host, left())?,
+                }
+            }
             None if left().is_zero() => return Err(overdue()),
             None => DotConn::connect(addr, host, left())?,
         };
@@ -664,14 +808,16 @@ impl Exchanger {
         conn.stream.sock.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
         conn.stream.sock.set_write_timeout(Some(left)).map_err(|e| e.to_string())?;
         let response = conn.exchange(query)?;
-        Ok(Self::park(&pool, conn, response))
+        Ok(self.park(&pool, conn, response))
     }
 
     // после успешного обмена соединение возвращается в пул, пока там есть место
-    fn park(pool: &Arc<Mutex<Vec<DotConn>>>, mut conn: DotConn, response: Vec<u8>) -> Vec<u8> {
+    fn park(&self, pool: &Arc<Mutex<Vec<DotConn>>>, mut conn: DotConn, response: Vec<u8>) -> Vec<u8> {
         conn.used = Instant::now();
         let mut free = pool.lock().unwrap_or_else(|e| e.into_inner());
-        if free.len() < POOL_SIZE {
+        // простоявшие дольше POOL_IDLE не держим
+        free.retain(|conn| conn.used.elapsed() < POOL_IDLE);
+        if free.len() < self.pool {
             free.push(conn);
         }
         response
@@ -682,6 +828,7 @@ impl Exchanger {
         let entry = failures.entry(key.to_string()).or_default();
         entry.count = entry.count.saturating_add(1);
         entry.skip_until = Some(Instant::now() + penalty(entry.count));
+        entry.at = Some(Instant::now());
     }
 
     fn mark_success(&self, key: &str) {
@@ -695,13 +842,25 @@ impl Exchanger {
 
     // Первый доступный апстрим цепочки; пропущенные предохранителем не пробуются
     pub fn exchange(&self, list: &[Upstream], query: &[u8]) -> Option<Outcome> {
+        self.exchange_within(list, query, CHAIN_BUDGET)
+    }
+
+    // Общий бюджет цепочки: каждый следующий апстрим получает только остаток,
+    // а не свои полные ATTEMPT
+    fn exchange_within(&self, list: &[Upstream], query: &[u8], budget: Duration) -> Option<Outcome> {
+        let deadline = Instant::now() + budget;
         let now = Instant::now();
         for (index, up) in list.iter().enumerate() {
             if self.skipped(&up.key(), now) {
                 continue;
             }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.note("цепочка апстримов исчерпала общий бюджет".to_string());
+                break;
+            }
             let started = Instant::now();
-            match self.try_one(up, query, ATTEMPT) {
+            match self.try_one(up, query, left) {
                 Ok(response) => {
                     self.mark_success(&up.key());
                     return Some(Outcome { response, index, elapsed: started.elapsed() });
@@ -715,6 +874,33 @@ impl Exchanger {
             }
         }
         None
+    }
+
+    // Цепочка апстримов сменилась: состояние прежних серверов больше не нужно и
+    // не должно копиться от перезагрузки к перезагрузке.
+    pub fn retain_upstreams(&self, list: &[Upstream]) {
+        let keys: HashSet<String> = list.iter().map(Upstream::key).collect();
+        let hosts: HashSet<String> = list.iter().map(|u| u.target.host.clone()).collect();
+        self.failures.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|key, failure| keys.contains(key) && failure.at.map_or(true, |at| at.elapsed() < PENALTY_KEEP));
+        self.bootstrap.lock().unwrap_or_else(|e| e.into_inner()).retain(|host, (at, found)| {
+            hosts.contains(host) && at.elapsed() < if found.is_empty() { BOOTSTRAP_NEGATIVE } else { BOOTSTRAP_TTL }
+        });
+        self.clients.lock().unwrap_or_else(|e| e.into_inner()).retain(|key, _| keys.contains(key));
+        let pools: Vec<Arc<Mutex<Vec<DotConn>>>> = {
+            let mut dots = self.dots.lock().unwrap_or_else(|e| e.into_inner());
+            dots.retain(|key, _| {
+                let host = key.rsplit_once('|').map(|(_, host)| host).unwrap_or(key);
+                hosts.contains(host)
+            });
+            dots.values().cloned().collect()
+        };
+        for pool in pools {
+            if let Ok(mut free) = pool.lock() {
+                free.retain(|conn| conn.used.elapsed() < POOL_IDLE);
+            }
+        }
+        self.preferred.lock().unwrap_or_else(|e| e.into_inner()).retain(|host, _| hosts.contains(host));
     }
 
     fn note(&self, text: String) {
@@ -1053,13 +1239,14 @@ mod tests {
     #[test]
     fn resolve_prefers_the_last_answering_address() {
         let ex = Exchanger::new();
+        let soon = || Instant::now() + Duration::from_secs(1);
         let target = Target { host: "192.0.2.1".into(), port: 53, path: None,
             ips: vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()] };
-        assert_eq!(ex.resolve(&target), target.ips);
+        assert_eq!(ex.resolve(&target, soon()), target.ips);
         ex.preferred.lock().unwrap().insert("192.0.2.1".into(), "192.0.2.2".parse().unwrap());
-        assert_eq!(ex.resolve(&target), vec!["192.0.2.2".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()]);
+        assert_eq!(ex.resolve(&target, soon()), vec!["192.0.2.2".parse::<IpAddr>().unwrap(), "192.0.2.1".parse().unwrap()]);
         let literal = Target { host: "192.0.2.9".into(), port: 53, path: None, ips: vec![] };
-        assert_eq!(ex.resolve(&literal), vec!["192.0.2.9".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ex.resolve(&literal, soon()), vec!["192.0.2.9".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]
@@ -1131,7 +1318,7 @@ mod tests {
         let response = ex.try_one(&up, &question(), Duration::from_millis(500)).unwrap();
         assert_eq!(query_id(&response), Some(0x1234));
         assert!(started.elapsed() < Duration::from_millis(400), "{:?}", started.elapsed());
-        assert_eq!(ex.resolve(&up.target), vec![second, first_ip], "ответивший адрес остаётся первым");
+        assert_eq!(ex.resolve(&up.target, Instant::now() + Duration::from_secs(1)), vec![second, first_ip], "ответивший адрес остаётся первым");
 
         // Один адрес: весь бюджет уходит на него, менять местами нечего
         let port = free_udp_port();
@@ -1184,5 +1371,153 @@ mod tests {
         assert_eq!(doh_sockets(&named, &named.ips),
             vec!["1.1.1.1:443".parse::<SocketAddr>().unwrap(), "1.0.0.1:443".parse::<SocketAddr>().unwrap()]);
         assert!(doh_client(&named, &named.ips, POOL_SIZE).is_ok());
+    }
+
+    #[test]
+    fn the_chain_budget_caps_the_total_wait() {
+        // Молчащий сервер: каждый апстрим ждал бы свой таймаут, но бюджет общий
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap();
+        let ex = Exchanger::new();
+        let list: Vec<Upstream> = (0..3).map(|i| local(addr, &format!("dns:dead{}", i), 0)).collect();
+        let started = Instant::now();
+        assert!(ex.exchange_within(&list, &question(), Duration::from_millis(500)).is_none());
+        let elapsed = started.elapsed();
+        assert!(Duration::from_millis(450) <= elapsed && elapsed < Duration::from_millis(1100), "{:?}", elapsed);
+        // Без обмена первый апстрим получает весь бюджет, остальные уже не пробуются
+        assert!(ex.penalized().len() == 1, "{:?}", ex.penalized());
+    }
+
+    #[test]
+    fn a_truncated_udp_answer_is_retried_over_tcp() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let udp = UdpSocket::bind(addr).unwrap();
+        let _tcp = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                if let Ok(query) = read_frame(&mut stream) {
+                    let _ = write_frame(&mut stream, &reply(&query));
+                }
+            }
+        });
+        let _udp = std::thread::spawn(move || {
+            let mut buffer = [0u8; 1500];
+            while let Ok((n, peer)) = udp.recv_from(&mut buffer) {
+                if n >= 12 {
+                    let mut short = reply(&buffer[..n]);
+                    short[2] |= 0x02; // TC
+                    short.truncate(short.len() - 6);
+                    let _ = udp.send_to(&short, peer);
+                }
+            }
+        });
+        let response = plain(addr, &question(), Duration::from_secs(2)).unwrap();
+        assert_eq!(address_answers(&response).len(), 1, "полный ответ пришёл по TCP");
+    }
+
+    #[test]
+    fn a_udp_answer_that_fills_the_buffer_is_not_trusted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let udp = UdpSocket::bind(addr).unwrap();
+        let _tcp = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                if let Ok(query) = read_frame(&mut stream) {
+                    let _ = write_frame(&mut stream, &reply(&query));
+                }
+            }
+        });
+        let _udp = std::thread::spawn(move || {
+            let mut buffer = [0u8; 1500];
+            while let Ok((_, peer)) = udp.recv_from(&mut buffer) {
+                // Ровно размер буфера получателя и без TC: могло быть усечено
+                let _ = udp.send_to(&vec![0u8; 4096], peer);
+            }
+        });
+        let response = plain(addr, &question(), Duration::from_secs(2)).unwrap();
+        assert_eq!(address_answers(&response).len(), 1, "неполный UDP-ответ заменён ответом по TCP");
+    }
+
+    #[test]
+    fn responses_must_match_the_question_and_a_real_rcode() {
+        let query = question();
+        let mut wrong = reply(&query);
+        wrong[13] = b'x'; // другое имя в секции вопроса
+        assert!(check_response(&query, wrong).unwrap_err().contains("другое имя"));
+        let mut failed = reply(&query);
+        failed[3] = 0x82; // SERVFAIL
+        assert!(check_response(&query, failed).unwrap_err().contains("ошибкой 2"));
+        let mut nxdomain = reply(&query);
+        nxdomain[3] = 0x83; // NXDOMAIN — настоящий ответ
+        assert!(check_response(&query, nxdomain).is_ok());
+        assert!(check_response(&query, reply(&query)).is_ok());
+        // QDCOUNT=0: тот же id и QR, но без секции вопроса — не доказательство,
+        // что это ответ на наш запрос
+        let mut no_question = reply(&query);
+        no_question[4..6].copy_from_slice(&0u16.to_be_bytes());
+        assert!(check_response(&query, no_question).unwrap_err().contains("без секции вопроса"));
+        assert!(check_response(&query, vec![0u8; 5]).is_err());
+    }
+
+    #[test]
+    fn own_resolver_address_is_not_used_as_upstream() {
+        let ex = Exchanger::new();
+        let soon = || Instant::now() + Duration::from_secs(1);
+        let at = |host: &str, port: u16, ips: &[&str]| Target { host: host.into(), port, path: None,
+            ips: ips.iter().map(|ip| ip.parse().unwrap()).collect() };
+        // Наш слушатель на :53 петлёй не считается допустимым апстримом
+        assert!(ex.resolve(&at("127.0.0.1", 53, &["127.0.0.1"]), soon()).is_empty());
+        assert!(ex.resolve(&at("::1", 53, &["::1"]), soon()).is_empty());
+        assert!(ex.resolve(&at("localhost", 53, &["127.0.0.1", "::1"]), soon()).is_empty());
+        // Локальный тестовый сервер на другом порту разрешён
+        assert_eq!(ex.resolve(&at("127.0.0.1", 5300, &["127.0.0.1"]), soon()), vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn invalid_names_are_rejected_instead_of_silently_dropped() {
+        assert!(try_build_query(1, "example.com", 1).is_ok());
+        assert!(try_build_query(1, "", 1).is_ok(), "корневой запрос допустим");
+        assert!(try_build_query(1, "a..b", 1).is_err(), "пустая метка");
+        assert!(try_build_query(1, &format!("{}.com", "a".repeat(64)), 1).is_err(), "метка длиннее 63");
+        assert!(try_build_query(1, &format!("{}.com", "a".repeat(250)), 1).is_err(), "имя длиннее 255");
+        assert_eq!(try_build_query(1, "example.com.", 1).unwrap(), build_query(1, "example.com.", 1));
+        // Кадр длиннее 16 бит не отправляется молча укороченным
+        let mut sink = Vec::new();
+        assert!(write_frame(&mut sink, &vec![0u8; 0x10000]).is_err());
+        assert!(write_frame(&mut sink, &[1, 2, 3]).is_ok());
+        assert_eq!(sink, vec![0, 3, 1, 2, 3]);
+    }
+
+    #[test]
+    fn unusable_addresses_are_filtered_out() {
+        assert!(usable_ip("1.1.1.1").is_some());
+        assert!(usable_ip("[2001:db8::1]").is_some());
+        assert!(usable_ip("::ffff:8.8.8.8").is_some());
+        for bad in ["127.0.0.1", "0.0.0.0", "255.255.255.255", "224.0.0.1", "::1", "::", "::ffff:127.0.0.1", "ff02::1"] {
+            assert!(usable_ip(bad).is_none(), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn state_of_removed_upstreams_is_evicted() {
+        let ex = Exchanger::new();
+        let up = |label: &str, host: &str| Upstream { label: label.into(), transport: Transport::Plain,
+            target: Target { host: host.into(), port: 53, path: None, ips: vec![] }, tier: 0 };
+        let a = up("dns:a", "a.example");
+        let b = up("dns:b", "b.example");
+        ex.failures.lock().unwrap().insert(a.key(), Failure {
+            count: 1, skip_until: Some(Instant::now() + Duration::from_secs(30)), at: Some(Instant::now()) });
+        ex.preferred.lock().unwrap().insert("a.example".into(), "192.0.2.1".parse().unwrap());
+        ex.bootstrap.lock().unwrap().insert("a.example".into(), (Instant::now(), vec!["192.0.2.1".parse().unwrap()]));
+        ex.retain_upstreams(std::slice::from_ref(&a));
+        assert!(ex.failures.lock().unwrap().contains_key(&a.key()));
+        assert!(ex.preferred.lock().unwrap().contains_key("a.example"));
+        assert!(ex.bootstrap.lock().unwrap().contains_key("a.example"));
+        ex.retain_upstreams(std::slice::from_ref(&b));
+        assert!(ex.failures.lock().unwrap().is_empty());
+        assert!(ex.preferred.lock().unwrap().is_empty());
+        assert!(ex.bootstrap.lock().unwrap().is_empty());
     }
 }

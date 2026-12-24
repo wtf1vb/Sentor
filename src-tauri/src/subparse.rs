@@ -1,7 +1,7 @@
 // Subscription body parsing and converters - port of Go vpnParseSubscriptionBody,
 // vpnDetectBodyFormat, vpnProxyFromOutbound, vpnProxiesFromJSON, vpnProxiesFromClash
 // and the userinfo helpers (vpn.go).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,55 @@ fn vpn_j_bool(m: &serde_json::Map<String, Value>, k: &str) -> bool {
 
 fn obj(v: &Value) -> Option<&serde_json::Map<String, Value>> {
     v.as_object()
+}
+
+// jstr_list — поле бывает строкой ("h2,http/1.1") или массивом (["h2"]):
+// alpn и path в Xray-конфигах встречаются в обоих видах.
+fn jstr_list(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(arr)) => {
+            let mut parts = Vec::new();
+            for it in arr {
+                if let Some(s) = it.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+            parts.join(",")
+        }
+        _ => String::new(),
+    }
+}
+
+fn first_nonempty(vals: impl IntoIterator<Item = String>) -> String {
+    vals.into_iter().find(|s| !s.is_empty()).unwrap_or_default()
+}
+
+// jbool_lenient — bool, но панели пишут и "true"/1 строкой.
+fn jbool_lenient(m: &serde_json::Map<String, Value>, k: &str) -> bool {
+    match m.get(k) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => matches!(s.trim().to_lowercase().as_str(), "1" | "true" | "yes"),
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    }
+}
+
+// jport — порт числом или строкой ("443"), как в v2rayN-ветке.
+fn jport(m: &serde_json::Map<String, Value>, k: &str) -> i32 {
+    match m.get(k) {
+        Some(Value::Number(n)) => n.as_f64().map(|f| f as i32).unwrap_or(0),
+        Some(Value::String(s)) => parse_port(s),
+        _ => 0,
+    }
+}
+
+// json_cfg_name — имя конфига целиком: "remarks" у Xray/v2ray, "tag" у sing-box.
+fn json_cfg_name(m: &serde_json::Map<String, Value>) -> String {
+    first_nonempty([vpn_j_str(m, "remarks"), vpn_j_str(m, "tag")])
 }
 
 // vpnProxyFromOutbound — outbound из sing-box JSON → VpnProxy
@@ -222,6 +271,310 @@ fn proxy_from_outbound(m: &serde_json::Map<String, Value>) -> Option<VpnProxy> {
     })
 }
 
+// xray_stream_extra — streamSettings Xray-outbound → поля extra. Ключи те же,
+// что читает vpnconfig::xray_outbound, поэтому импортированный из конфига ключ
+// снова собирается в рабочий outbound.
+fn xray_stream_extra(m: &serde_json::Map<String, Value>, extra: &mut HashMap<String, String>) {
+    let Some(ss) = m.get("streamSettings").and_then(obj) else {
+        return;
+    };
+    let mut net = vpn_j_str(ss, "network").to_lowercase();
+    // Xray 25+ называет TCP-транспорт «raw» — для Sentor это обычный tcp
+    // (иначе flow xtls-rprx-vision терялся, а network=raw не понимался).
+    if net.is_empty() || net == "raw" {
+        net = "tcp".into();
+    }
+    // splithttp — прежнее имя xhttp
+    if net == "splithttp" {
+        net = "xhttp".into();
+    }
+    match net.as_str() {
+        "tcp" => {}
+        "h2" | "h2c" | "http" => {
+            extra.insert("type".into(), "h2".into());
+        }
+        _ => {
+            extra.insert("type".into(), net.clone());
+        }
+    }
+    // Транспортные настройки: path/host/serviceName у каждого свои.
+    match net.as_str() {
+        "ws" => {
+            if let Some(w) = ss.get("wsSettings").and_then(obj) {
+                let path = vpn_j_str(w, "path");
+                if !path.is_empty() {
+                    extra.insert("path".into(), path);
+                }
+                if let Some(h) = w.get("headers").and_then(obj) {
+                    let host = first_nonempty([vpn_j_str(h, "Host"), vpn_j_str(h, "host")]);
+                    if !host.is_empty() {
+                        extra.insert("host".into(), host);
+                    }
+                }
+            }
+        }
+        "grpc" => {
+            if let Some(g) = ss.get("grpcSettings").and_then(obj) {
+                let sn = vpn_j_str(g, "serviceName");
+                if !sn.is_empty() {
+                    extra.insert("servicename".into(), sn);
+                }
+            }
+        }
+        "httpupgrade" => {
+            if let Some(h) = ss.get("httpupgradeSettings").and_then(obj) {
+                let path = vpn_j_str(h, "path");
+                if !path.is_empty() {
+                    extra.insert("path".into(), path);
+                }
+                let host = vpn_j_str(h, "host");
+                if !host.is_empty() {
+                    extra.insert("host".into(), host);
+                }
+            }
+        }
+        "xhttp" => {
+            if let Some(x) = ss.get("xhttpSettings").and_then(obj) {
+                let path = vpn_j_str(x, "path");
+                if !path.is_empty() {
+                    extra.insert("path".into(), path);
+                }
+                let host = vpn_j_str(x, "host");
+                if !host.is_empty() {
+                    extra.insert("host".into(), host);
+                }
+                let mode = vpn_j_str(x, "mode");
+                if !mode.is_empty() {
+                    extra.insert("mode".into(), mode);
+                }
+            }
+        }
+        "h2" | "h2c" | "http" => {
+            if let Some(h) = ss.get("httpSettings").and_then(obj) {
+                let path = vpn_j_str(h, "path");
+                if !path.is_empty() {
+                    extra.insert("path".into(), path);
+                }
+                let host = jstr_list(h.get("host"));
+                if !host.is_empty() {
+                    extra.insert("host".into(), host);
+                }
+            }
+        }
+        "tcp" => {
+            // tcpSettings.header.type == "http": маскировка под HTTP
+            if let Some(hd) = ss.get("tcpSettings").and_then(obj).and_then(|t| t.get("header")).and_then(obj) {
+                if vpn_j_str(hd, "type").eq_ignore_ascii_case("http") {
+                    if let Some(req) = hd.get("request").and_then(obj) {
+                        let path = jstr_list(req.get("path"));
+                        if !path.is_empty() {
+                            extra.insert("path".into(), path);
+                        }
+                        if let Some(h) = req.get("headers").and_then(obj) {
+                            let host = jstr_list(h.get("Host"));
+                            if !host.is_empty() {
+                                extra.insert("host".into(), host);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    // security: none/tls/reality/xtls (xtls ядро ведёт как tls)
+    let sec = vpn_j_str(ss, "security").to_lowercase();
+    match sec.as_str() {
+        "tls" | "xtls" => {
+            extra.insert("security".into(), "tls".into());
+            if let Some(t) = ss.get("tlsSettings").and_then(obj) {
+                let sni = first_nonempty([vpn_j_str(t, "serverName"), vpn_j_str(t, "sni")]);
+                if !sni.is_empty() {
+                    extra.insert("sni".into(), sni);
+                }
+                if jbool_lenient(t, "allowInsecure") {
+                    extra.insert("allowInsecure".into(), "1".into());
+                }
+                let fp = vpn_j_str(t, "fingerprint");
+                if !fp.is_empty() {
+                    extra.insert("fp".into(), fp);
+                }
+                let alpn = jstr_list(t.get("alpn"));
+                if !alpn.is_empty() {
+                    extra.insert("alpn".into(), alpn);
+                }
+            }
+        }
+        "reality" => {
+            extra.insert("security".into(), "reality".into());
+            if let Some(r) = ss.get("realitySettings").and_then(obj) {
+                let sni = first_nonempty([vpn_j_str(r, "serverName"), vpn_j_str(r, "sni")]);
+                if !sni.is_empty() {
+                    extra.insert("sni".into(), sni);
+                }
+                let pbk = first_nonempty([vpn_j_str(r, "publicKey"), vpn_j_str(r, "pbk")]);
+                if !pbk.is_empty() {
+                    extra.insert("pbk".into(), pbk);
+                }
+                let sid = first_nonempty([vpn_j_str(r, "shortId"), vpn_j_str(r, "sid")]);
+                if !sid.is_empty() {
+                    extra.insert("sid".into(), sid);
+                }
+                let fp = vpn_j_str(r, "fingerprint");
+                if !fp.is_empty() {
+                    extra.insert("fp".into(), fp);
+                }
+                if jbool_lenient(r, "allowInsecure") {
+                    extra.insert("allowInsecure".into(), "1".into());
+                }
+                let alpn = jstr_list(r.get("alpn"));
+                if !alpn.is_empty() {
+                    extra.insert("alpn".into(), alpn);
+                }
+            }
+            // без publicKey reality-ключ всё равно не подключится: оставляем
+            // TLS, как в sing-box-ветке, а не нерабочий reality
+            if extra.get("pbk").map(|s| s.is_empty()).unwrap_or(true) {
+                extra.insert("security".into(), "tls".into());
+            }
+        }
+        "" | "none" => {}
+        other => {
+            extra.insert("security".into(), other.to_string());
+        }
+    }
+}
+
+// xrayOutboundToProxy — Xray-core outbound (protocol/settings/streamSettings)
+// → VpnProxy. Имя: tag outbound'а, иначе remarks/tag конфига, иначе адрес.
+// freedom/blackhole/dns/direct и пустые outbound'ы пропускаются.
+fn proxy_from_xray(m: &serde_json::Map<String, Value>, cfg_name: &str) -> Option<VpnProxy> {
+    // В Sentor Shadowsocks называется «ss» (так его ждёт vpnconfig).
+    // Xray-протокол «hysteria» с version=2 — это Hysteria2.
+    let proto = match vpn_j_str(m, "protocol").to_lowercase().as_str() {
+        "shadowsocks" => "ss".to_string(),
+        "hysteria" => "hysteria2".to_string(),
+        other => other.to_string(),
+    };
+    let settings = m.get("settings").and_then(obj);
+    let stream = m.get("streamSettings").and_then(obj);
+    let (host, port, cred, mut extra) = match proto.as_str() {
+        "vless" | "vmess" => {
+            // Два вида settings:
+            //  • flat:  {"address":"…","port":443,"id":"…","flow":"…"} (так пишут many panels)
+            //  • vnext: {"vnext":[{"address":"…","port":443,"users":[{"id":"…"}]}]}
+            let (endpoint, user) = if let Some(vnext) = settings
+                .and_then(|s| s.get("vnext"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_object())
+            {
+                let user = vnext.get("users")?.as_array()?.first()?.as_object()?;
+                (vnext, user)
+            } else {
+                let flat = settings?;
+                (flat, flat)
+            };
+            let host = vpn_j_str(endpoint, "address");
+            let port = jport(endpoint, "port");
+            let cred = vpn_j_str(user, "id");
+            let mut extra: HashMap<String, String> = HashMap::new();
+            extra.insert("cred".into(), cred.clone());
+            if proto == "vmess" {
+                extra.insert("aid".into(), vpn_j_int(user, "alterId").to_string());
+                let scy = vpn_j_str(user, "security");
+                if !scy.is_empty() {
+                    extra.insert("scy".into(), scy);
+                }
+            } else {
+                let flow = vpn_j_str(user, "flow");
+                if !flow.is_empty() {
+                    extra.insert("flow".into(), flow);
+                }
+                let enc = vpn_j_str(user, "encryption");
+                if !enc.is_empty() {
+                    extra.insert("encryption".into(), enc);
+                }
+            }
+            (host, port, cred, extra)
+        }
+        "trojan" => {
+            let srv = settings
+                .and_then(|s| s.get("servers"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_object());
+            let (host, port, pw) = if let Some(srv) = srv {
+                (vpn_j_str(srv, "address"), jport(srv, "port"), vpn_j_str(srv, "password"))
+            } else {
+                let flat = settings?;
+                (vpn_j_str(flat, "address"), jport(flat, "port"), vpn_j_str(flat, "password"))
+            };
+            let mut extra: HashMap<String, String> = HashMap::new();
+            extra.insert("cred".into(), pw.clone());
+            (host, port, pw, extra)
+        }
+        "ss" | "shadowsocks" => {
+            let srv = settings
+                .and_then(|s| s.get("servers"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_object());
+            let (host, port, pw, method) = if let Some(srv) = srv {
+                (vpn_j_str(srv, "address"), jport(srv, "port"), vpn_j_str(srv, "password"), vpn_j_str(srv, "method"))
+            } else {
+                let flat = settings?;
+                (vpn_j_str(flat, "address"), jport(flat, "port"), vpn_j_str(flat, "password"), vpn_j_str(flat, "method"))
+            };
+            let mut extra: HashMap<String, String> = HashMap::new();
+            extra.insert("method".into(), method);
+            extra.insert("cred".into(), pw.clone());
+            (host, port, pw, extra)
+        }
+        "hysteria2" => {
+            // Xray: protocol="hysteria", settings.version=2, пароль в
+            // streamSettings.hysteriaSettings.auth. Hysteria v1 не поддерживается.
+            let flat = settings?;
+            let hs = stream.and_then(|s| s.get("hysteriaSettings")).and_then(obj);
+            let ver = vpn_j_int(flat, "version");
+            let hver = hs.map(|x| vpn_j_int(x, "version")).unwrap_or(0);
+            if ver != 2 && hver != 2 {
+                return None;
+            }
+            let auth = first_nonempty([
+                hs.map(|x| vpn_j_str(x, "auth")).unwrap_or_default(),
+                vpn_j_str(flat, "auth"),
+            ]);
+            let mut extra: HashMap<String, String> = HashMap::new();
+            extra.insert("cred".into(), auth.clone());
+            (vpn_j_str(flat, "address"), jport(flat, "port"), auth, extra)
+        }
+        // freedom/blackhole/dns/direct и прочие не-серверы
+        _ => return None,
+    };
+    if host.is_empty() || !port_ok(port) || cred.is_empty() {
+        return None;
+    }
+    xray_stream_extra(m, &mut extra);
+    // имя: tag outbound'а → remarks/tag конфига → пусто (по требованию;
+    // существующие sing-box/v2rayN-ветки оставляют свой host-фолбэк)
+    let mut name = vpn_j_str(m, "tag");
+    if name.is_empty() {
+        name = cfg_name.to_string();
+    }
+    Some(VpnProxy {
+        id: new_id(),
+        proto,
+        name,
+        host,
+        port,
+        raw: String::new(),
+        sub_id: None,
+        manual: None,
+        extra: Some(extra),
+    })
+}
+
 // v2rayN-JSON (массив объектов v/ps/add/port/id/...): распространённый формат
 // панелей. Отличается от sing-box outbound именами полей; протокол в объекте
 // не указан — эвристика: scy (vmess-шифр) есть → vmess, иначе vless.
@@ -324,45 +677,72 @@ pub fn proxies_from_json(body: &str) -> Vec<VpnProxy> {
         return Vec::new();
     };
     let mut out: Vec<VpnProxy> = Vec::new();
-    let add_obj = |m: &serde_json::Map<String, Value>, out: &mut Vec<VpnProxy>| {
-        // сначала sing-box/xray outbound (по полю "type"), затем v2rayN
-        // (по полям add/id — у sing-box таких нет)
-        if let Some(p) = proxy_from_outbound(m) {
-            out.push(p);
-            return;
-        }
-        if m.contains_key("add") && m.contains_key("id") {
-            if let Some(p) = proxy_from_v2rayn(m) {
-                out.push(p);
-            }
-        }
-    };
-    match &root {
+    collect_json_node(&root, "", &mut out);
+    dedupe_json_proxies(&mut out);
+    out
+}
+
+// Полный Xray-ответ из нескольких конфигов (профили «Автовыбор», «Германия»
+// и т.п.) делит одни и те же узлы: один сервер встречается в десятках профилей.
+// Оставляем первое вхождение одинакового (proto, host, port, extra), чтобы
+// импорт не создавал сотни дубликатов.
+fn dedupe_json_proxies(list: &mut Vec<VpnProxy>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    list.retain(|p| {
+        let mut parts: Vec<String> = p
+            .extra
+            .as_ref()
+            .map(|e| e.iter().map(|(k, v)| format!("{}={}", k, v)).collect())
+            .unwrap_or_default();
+        parts.sort();
+        let key = format!("{}\u{0}{}\u{0}{}\u{0}{}", p.proto, p.host, p.port, parts.join("\u{1}"));
+        seen.insert(key)
+    });
+}
+
+// collect_json_node — обход JSON. Массив может содержать и отдельные
+// outbound'ы, и целые конфиги с "outbounds" (Xray/sing-box), поэтому рекурсия:
+// один плоский проход терял вложенные конфиги. cfg_name — remarks/tag конфига,
+// он становится именем прокси, если у outbound'а нет своего tag.
+fn collect_json_node(v: &Value, cfg_name: &str, out: &mut Vec<VpnProxy>) {
+    match v {
         Value::Array(arr) => {
             for it in arr {
-                match it {
-                    Value::String(s) => {
-                        if let Ok(p) = parse_link(s) {
-                            out.push(p);
-                        }
-                    }
-                    Value::Object(m) => add_obj(m, &mut out),
-                    _ => {}
+                collect_json_node(it, cfg_name, out);
+            }
+        }
+        Value::Object(m) => {
+            if let Some(Value::Array(ob)) = m.get("outbounds") {
+                let own = json_cfg_name(m);
+                let name = if own.is_empty() { cfg_name.to_string() } else { own };
+                for it in ob {
+                    collect_json_node(it, &name, out);
+                }
+                return;
+            }
+            // сначала sing-box outbound (по полю "type"), затем Xray
+            // (protocol/settings/streamSettings), затем v2rayN (add/id)
+            if let Some(p) = proxy_from_outbound(m) {
+                out.push(p);
+                return;
+            }
+            if let Some(p) = proxy_from_xray(m, cfg_name) {
+                out.push(p);
+                return;
+            }
+            if m.contains_key("add") && m.contains_key("id") {
+                if let Some(p) = proxy_from_v2rayn(m) {
+                    out.push(p);
                 }
             }
         }
-        Value::Object(r) => {
-            if let Some(Value::Array(ob)) = r.get("outbounds") {
-                for it in ob {
-                    if let Value::Object(m) = it {
-                        add_obj(m, &mut out);
-                    }
-                }
+        Value::String(s) => {
+            if let Ok(p) = parse_link(s) {
+                out.push(p);
             }
         }
         _ => {}
     }
-    out
 }
 
 // clashNode — прокси из clash/mihomo YAML
@@ -600,6 +980,15 @@ fn detect_body_format(tools: &Path, body: &str, depth: i32) -> Vec<VpnProxy> {
         if !px.is_empty() {
             return px;
         }
+        // JSON разобрался, но серверов в нём нет: отличаем «конфиг из одних
+        // freedom/blackhole/dns» от мусора — общий текст «не удалось
+        // распознать» вводил в заблуждение.
+        if serde_json::from_str::<Value>(body).is_ok() {
+            log_add(
+                "sub",
+                "JSON-конфиг без поддерживаемых серверов (только freedom/blackhole/dns?)",
+            );
+        }
     }
     // YAML: clash/mihomo-конфиг с секцией proxies
     if body.starts_with("proxies:") || body.contains("\nproxies:") {
@@ -674,15 +1063,8 @@ fn detect_body_format(tools: &Path, body: &str, depth: i32) -> Vec<VpnProxy> {
 // (см. detect_body_format): без него каждая ссылка получала свои 90 с.
 fn fetch_subscription_budgeted(tools: &Path, link: &str, budget: Option<Instant>) -> Result<String, String> {
     let st = crate::store::load_vpn_settings(tools);
-    crate::subfetch::sub_fetch_content_info(
-        link,
-        st.spoof_ua.trim(),
-        st.spoof_hwid.trim(),
-        st.spoof_os.trim(),
-        0,
-        None,
-        budget,
-    )
+    let spoof = crate::subfetch::Spoof::from_settings(&st);
+    crate::subfetch::sub_fetch_content_info(link, &spoof, 0, None, budget)
 }
 
 #[cfg(test)]
@@ -868,5 +1250,310 @@ proxies:
         let px = parse_subscription_body(Path::new("Z:\\nonexistent"), &outer);
         assert_eq!(px.len(), 2);
         assert_eq!(px[0].host, "7.7.7.7");
+    }
+
+    // ---------- Xray-конфиги (protocol/settings/streamSettings) ----------
+    // Все id/пароли/домены ниже вымышлены.
+
+    #[test]
+    fn xray_config_vless_reality_ws() {
+        let body = r#"{
+            "remarks": "Нидерланды",
+            "log": {"loglevel": "warning"},
+            "dns": {"queryStrategy": "UseIP"},
+            "outbounds": [
+                {
+                    "tag": "nl-1",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{
+                        "address": "nl.example.com",
+                        "port": 443,
+                        "users": [{"id": "11111111-2222-3333-4444-555555555555", "encryption": "none", "flow": "xtls-rprx-vision"}]
+                    }]},
+                    "streamSettings": {
+                        "network": "ws",
+                        "security": "reality",
+                        "realitySettings": {"serverName": "cdn.example.com", "publicKey": "FAKE-PBK", "shortId": "0123abcd", "fingerprint": "chrome"},
+                        "wsSettings": {"path": "/ray", "headers": {"Host": "ws.example.com"}}
+                    }
+                },
+                {"tag": "direct", "protocol": "freedom"}
+            ]
+        }"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 1);
+        let p = &px[0];
+        assert_eq!(p.proto, "vless");
+        assert_eq!(p.host, "nl.example.com");
+        assert_eq!(p.port, 443);
+        assert_eq!(p.name, "nl-1");
+        let e = p.extra.as_ref().unwrap();
+        assert_eq!(e.get("cred").unwrap(), "11111111-2222-3333-4444-555555555555");
+        assert_eq!(e.get("flow").unwrap(), "xtls-rprx-vision");
+        assert_eq!(e.get("security").unwrap(), "reality");
+        assert_eq!(e.get("pbk").unwrap(), "FAKE-PBK");
+        assert_eq!(e.get("sid").unwrap(), "0123abcd");
+        assert_eq!(e.get("sni").unwrap(), "cdn.example.com");
+        assert_eq!(e.get("fp").unwrap(), "chrome");
+        assert_eq!(e.get("type").unwrap(), "ws");
+        assert_eq!(e.get("path").unwrap(), "/ray");
+        assert_eq!(e.get("host").unwrap(), "ws.example.com");
+    }
+
+    #[test]
+    fn xray_config_vmess_grpc_tls() {
+        // порт строкой ("8443") — панели так тоже пишут
+        let body = r#"{
+            "remarks": "Германия",
+            "outbounds": [{
+                "protocol": "vmess",
+                "settings": {"vnext": [{"address": "de.example.com", "port": "8443", "users": [{"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "alterId": 0, "security": "auto"}]}]},
+                "streamSettings": {
+                    "network": "grpc",
+                    "security": "tls",
+                    "tlsSettings": {"serverName": "de.example.com", "allowInsecure": true, "fingerprint": "firefox", "alpn": ["h2", "http/1.1"]},
+                    "grpcSettings": {"serviceName": "gsvc"}
+                }
+            }]
+        }"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 1);
+        let p = &px[0];
+        assert_eq!(p.proto, "vmess");
+        assert_eq!(p.host, "de.example.com");
+        assert_eq!(p.port, 8443);
+        // нет tag outbound'а — имя из remarks конфига
+        assert_eq!(p.name, "Германия");
+        let e = p.extra.as_ref().unwrap();
+        assert_eq!(e.get("cred").unwrap(), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        assert_eq!(e.get("aid").unwrap(), "0");
+        assert_eq!(e.get("scy").unwrap(), "auto");
+        assert_eq!(e.get("security").unwrap(), "tls");
+        assert_eq!(e.get("sni").unwrap(), "de.example.com");
+        assert_eq!(e.get("allowInsecure").unwrap(), "1");
+        assert_eq!(e.get("fp").unwrap(), "firefox");
+        assert_eq!(e.get("alpn").unwrap(), "h2,http/1.1");
+        assert_eq!(e.get("type").unwrap(), "grpc");
+        assert_eq!(e.get("servicename").unwrap(), "gsvc");
+    }
+
+    #[test]
+    fn xray_config_trojan_ws() {
+        let body = r#"{
+            "remarks": "Троян",
+            "outbounds": [{
+                "protocol": "trojan",
+                "settings": {"servers": [{"address": "tj.example.com", "port": 443, "password": "fake-pass"}]},
+                "streamSettings": {"network": "ws", "security": "tls", "tlsSettings": {"serverName": "tj.example.com"}, "wsSettings": {"path": "/tj"}}
+            }]
+        }"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 1);
+        let p = &px[0];
+        assert_eq!(p.proto, "trojan");
+        assert_eq!(p.host, "tj.example.com");
+        assert_eq!(p.port, 443);
+        assert_eq!(p.name, "Троян");
+        let e = p.extra.as_ref().unwrap();
+        assert_eq!(e.get("cred").unwrap(), "fake-pass");
+        assert_eq!(e.get("security").unwrap(), "tls");
+        assert_eq!(e.get("sni").unwrap(), "tj.example.com");
+        assert_eq!(e.get("type").unwrap(), "ws");
+        assert_eq!(e.get("path").unwrap(), "/tj");
+    }
+
+    #[test]
+    fn xray_config_shadowsocks() {
+        let body = r#"{
+            "remarks": "Шифр",
+            "outbounds": [{
+                "protocol": "shadowsocks",
+                "settings": {"servers": [{"address": "ss.example.com", "port": 8388, "method": "aes-256-gcm", "password": "fake-ss-pass"}]}
+            }]
+        }"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 1);
+        let p = &px[0];
+        assert_eq!(p.proto, "ss");
+        assert_eq!(p.host, "ss.example.com");
+        assert_eq!(p.port, 8388);
+        assert_eq!(p.name, "Шифр");
+        let e = p.extra.as_ref().unwrap();
+        assert_eq!(e.get("method").unwrap(), "aes-256-gcm");
+        assert_eq!(e.get("cred").unwrap(), "fake-ss-pass");
+    }
+
+    #[test]
+    fn xray_config_xhttp_and_httpupgrade() {
+        let body = r#"{"outbounds":[
+            {"tag":"x","protocol":"vless","settings":{"vnext":[{"address":"x.example.com","port":443,"users":[{"id":"u-x"}]}]},
+             "streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"x.example.com"},
+                               "xhttpSettings":{"path":"/xh","host":"xh.example.com","mode":"packet-up"}}},
+            {"tag":"hu","protocol":"vless","settings":{"vnext":[{"address":"hu.example.com","port":443,"users":[{"id":"u-hu"}]}]},
+             "streamSettings":{"network":"httpupgrade","httpupgradeSettings":{"path":"/hu","host":"hu.example.com"}}}
+        ]}"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 2);
+        let e = px[0].extra.as_ref().unwrap();
+        assert_eq!(e.get("type").unwrap(), "xhttp");
+        assert_eq!(e.get("path").unwrap(), "/xh");
+        assert_eq!(e.get("host").unwrap(), "xh.example.com");
+        assert_eq!(e.get("mode").unwrap(), "packet-up");
+        assert_eq!(e.get("security").unwrap(), "tls");
+        let e = px[1].extra.as_ref().unwrap();
+        assert_eq!(e.get("type").unwrap(), "httpupgrade");
+        assert_eq!(e.get("path").unwrap(), "/hu");
+        assert_eq!(e.get("host").unwrap(), "hu.example.com");
+        assert!(!e.contains_key("security"));
+    }
+
+    #[test]
+    fn xray_config_array_of_configs() {
+        let body = r#"[
+            {"remarks": "Конфиг A", "outbounds": [
+                {"tag": "a-1", "protocol": "vless", "settings": {"vnext": [{"address": "a.example.com", "port": 443, "users": [{"id": "uuid-a"}]}]}}
+            ]},
+            {"remarks": "Конфиг B", "outbounds": [
+                {"protocol": "trojan", "settings": {"servers": [{"address": "b.example.com", "port": 8443, "password": "pw-b"}]}}
+            ]}
+        ]"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 2);
+        assert_eq!(px[0].name, "a-1");
+        assert_eq!(px[0].proto, "vless");
+        assert_eq!(px[1].name, "Конфиг B");
+        assert_eq!(px[1].proto, "trojan");
+        assert_eq!(px[1].host, "b.example.com");
+        assert_eq!(px[1].port, 8443);
+    }
+
+    #[test]
+    fn xray_config_flat_vless_raw_vision() {
+        let body = r#"{
+            "remarks": "Финляндия",
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {"address": "fi.example.com", "port": 443, "id": "231feefb-a936-42f1-8d30-1fe424a7fb2c", "encryption": "none", "flow": "xtls-rprx-vision", "level": 0},
+                "streamSettings": {
+                    "network": "raw", "security": "reality",
+                    "realitySettings": {"serverName": "www.example.com", "fingerprint": "firefox", "publicKey": "FAKE-PBK", "shortId": "abcd", "spiderX": "/"}
+                }
+            }]
+        }"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 1);
+        let p = &px[0];
+        assert_eq!(p.proto, "vless");
+        assert_eq!(p.host, "fi.example.com");
+        assert_eq!(p.port, 443);
+        assert_eq!(p.name, "proxy");
+        let e = p.extra.as_ref().unwrap();
+        assert_eq!(e.get("cred").unwrap(), "231feefb-a936-42f1-8d30-1fe424a7fb2c");
+        assert_eq!(e.get("flow").unwrap(), "xtls-rprx-vision");
+        assert_eq!(e.get("security").unwrap(), "reality");
+        assert_eq!(e.get("pbk").unwrap(), "FAKE-PBK");
+        assert_eq!(e.get("sid").unwrap(), "abcd");
+        assert_eq!(e.get("sni").unwrap(), "www.example.com");
+        assert_eq!(e.get("fp").unwrap(), "firefox");
+        // network raw нормализован в tcp: транспорт не нужен, flow остаётся
+        assert!(!e.contains_key("type"));
+        let sb = crate::vpnconfig::vpn_outbound(p, "").unwrap();
+        assert_eq!(sb["flow"], "xtls-rprx-vision");
+        assert!(sb.get("transport").is_none());
+        let xr = crate::vpnconfig::xray_outbound(p, "").unwrap();
+        assert_eq!(xr["streamSettings"]["network"], "tcp");
+        assert_eq!(xr["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision");
+    }
+
+    #[test]
+    fn xray_config_hysteria_v2_outbound() {
+        let body = r#"{
+            "remarks": "NL",
+            "outbounds": [{
+                "tag": "proxy-1",
+                "protocol": "hysteria",
+                "settings": {"address": "nl.example.com", "port": 54183, "version": 2},
+                "streamSettings": {
+                    "network": "hysteria", "security": "tls",
+                    "hysteriaSettings": {"version": 2, "auth": "hy-auth-pass"},
+                    "tlsSettings": {"serverName": "nl.example.com", "fingerprint": "firefox"}
+                }
+            }]
+        }"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 1);
+        let p = &px[0];
+        assert_eq!(p.proto, "hysteria2");
+        assert_eq!(p.host, "nl.example.com");
+        assert_eq!(p.port, 54183);
+        let e = p.extra.as_ref().unwrap();
+        assert_eq!(e.get("cred").unwrap(), "hy-auth-pass");
+        assert_eq!(e.get("sni").unwrap(), "nl.example.com");
+        assert_eq!(e.get("fp").unwrap(), "firefox");
+        let sb = crate::vpnconfig::vpn_outbound(p, "").unwrap();
+        assert_eq!(sb["type"], "hysteria2");
+        assert_eq!(sb["password"], "hy-auth-pass");
+    }
+
+    #[test]
+    fn xray_config_array_dedupes_shared_outbounds() {
+        let shared = r#"{"tag":"proxy-1","protocol":"vless","settings":{"address":"shared.example.com","port":443,"id":"uuid-shared"},"streamSettings":{"network":"raw","security":"reality","realitySettings":{"serverName":"s.example.com","publicKey":"PBK","shortId":"01"}}}"#;
+        let body = format!(
+            r#"[{{"remarks":"A","outbounds":[{},{{"protocol":"freedom","tag":"direct"}}]}},{{"remarks":"B","outbounds":[{}]}}]"#,
+            shared, shared
+        );
+        let px = proxies_from_json(&body);
+        assert_eq!(px.len(), 1);
+        assert_eq!(px[0].host, "shared.example.com");
+    }
+
+    #[test]
+    fn xray_config_mixed_array() {
+        let body = r#"[
+            {"protocol": "vless", "settings": {"vnext": [{"address": "m1.example.com", "port": 443, "users": [{"id": "uuid-m1"}]}]}},
+            "trojan://pw-m2@m2.example.com:443#link-name",
+            {"remarks": "Вложенный", "outbounds": [
+                {"protocol": "shadowsocks", "settings": {"servers": [{"address": "m3.example.com", "port": 8388, "method": "chacha20-ietf-poly1305", "password": "pw-m3"}]}}
+            ]},
+            {"type": "direct", "tag": "direct"}
+        ]"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 3);
+        assert_eq!((px[0].proto.as_str(), px[0].host.as_str()), ("vless", "m1.example.com"));
+        assert_eq!((px[1].proto.as_str(), px[1].name.as_str()), ("trojan", "link-name"));
+        assert_eq!((px[2].proto.as_str(), px[2].host.as_str()), ("ss", "m3.example.com"));
+        assert_eq!(px[2].name, "Вложенный");
+    }
+
+    #[test]
+    fn xray_config_name_empty_without_tag_or_remarks() {
+        // ни tag у outbound'а, ни remarks/tag у конфига → имя пустое (host
+        // в имя не подставляется: так задано для Xray-ветки)
+        let body = r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"n.example.com","port":443,"users":[{"id":"u-n"}]}]}}]}"#;
+        let px = proxies_from_json(body);
+        assert_eq!(px.len(), 1);
+        assert_eq!(px[0].name, "");
+        assert_eq!(px[0].host, "n.example.com");
+    }
+
+    #[test]
+    fn xray_config_only_freedom_dns_is_empty() {
+        let body = r#"{"remarks":"x","outbounds":[
+            {"protocol":"freedom","tag":"direct"},
+            {"protocol":"blackhole"},
+            {"protocol":"dns"},
+            {"protocol":"vless","settings":{"vnext":[{"address":"","port":443,"users":[{"id":"u"}]}]}}
+        ]}"#;
+        assert!(proxies_from_json(body).is_empty());
+        // общий путь не падает и не выдумывает серверы
+        assert!(parse_subscription_body(Path::new("Z:\\nonexistent"), body).is_empty());
+    }
+
+    #[test]
+    fn xray_config_broken_json_is_empty() {
+        let body = r#"{"outbounds":[{"protocol":"vless","#;
+        assert!(proxies_from_json(body).is_empty());
+        assert!(parse_subscription_body(Path::new("Z:\\nonexistent"), body).is_empty());
     }
 }

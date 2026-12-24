@@ -5,7 +5,7 @@
 // (dnsupstream). Журнал хранится только в памяти, на диск уходят одни счётчики
 // для графика. Интерфейс общается с процессом через управляющий TCP-сокет на
 // loopback: случайный порт и токен лежат в heartbeat-файле рядом с pid.
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -44,13 +44,15 @@ pub fn now_ms() -> u64 {
 
 // ---------- вшитые списки категорий ----------
 
-// Порядок как в dnsconfig::CATEGORIES[0..5]; «Мои правила» списка не имеют
+// Порядок как в dnsconfig::CATEGORIES[0..5]; «Мои правила» списка не имеют.
+// Индексы 3 и 4: «Фишинговые сайты» (CATEGORIES[3]) → ads_phishing,
+// «Азартные игры» (CATEGORIES[4]) → ads_gambling.
 pub const LIST_FILES: [&str; RULES_CATEGORY] = [
     "ads_multi_normal.lst.gz",
     "ads_multi_pro.lst.gz",
     "ads_tif.lst.gz",
-    "ads_gambling.lst.gz",
     "ads_phishing.lst.gz",
+    "ads_gambling.lst.gz",
 ];
 
 pub struct DomainList {
@@ -58,26 +60,59 @@ pub struct DomainList {
     #[allow(dead_code)]
     text: &'static str,
     set: HashSet<&'static str>,
+    // список не распаковался: категория «включена», но пуста — это видно в статусе
+    failed: bool,
+}
+
+// Строка списка → домен. Тот же разбор, что у маршрутизации (нижний регистр,
+// комментарии, CR, «domain:», «*.», точка на конце), плюс hosts-формат
+// «0.0.0.0 domain». IP и CIDR в списках доменов не нужны.
+fn list_domain(line: &str) -> Option<String> {
+    let mut line = line.trim();
+    for prefix in ["0.0.0.0", "127.0.0.1", "::"] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            if rest.starts_with(char::is_whitespace) {
+                line = rest.trim_start();
+                break;
+            }
+        }
+    }
+    let (domain, _) = crate::route_rules::route_parse_line(line);
+    (!domain.is_empty()).then_some(domain)
 }
 
 impl DomainList {
     fn load(name: &'static str) -> DomainList {
         let data = crate::route_rules::embedded_list(name).unwrap_or_default();
+        let mut failed = false;
         let raw: String = if name.ends_with(".gz") {
             let mut text = String::new();
             if flate2::read::GzDecoder::new(data).read_to_string(&mut text).is_err() {
                 text.clear();
+                failed = true;
             }
             text
         } else {
             String::from_utf8_lossy(data).into_owned()
         };
-        let text: &'static str = Box::leak(raw.into_boxed_str());
-        DomainList { set: HashSet::from_iter(text.lines().filter(|line| !line.is_empty())), text }
+        let mut normalized = String::with_capacity(raw.len());
+        for line in raw.lines() {
+            if let Some(domain) = list_domain(line) {
+                normalized.push_str(&domain);
+                normalized.push('\n');
+            }
+        }
+        let text: &'static str = Box::leak(normalized.into_boxed_str());
+        DomainList { set: HashSet::from_iter(text.lines().filter(|line| !line.is_empty())), text, failed }
     }
 
     pub fn len(&self) -> usize {
         self.set.len()
+    }
+
+    // список не распаковался (категория включена, но пуста)
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     // суффикс-матч: cdn.ads.example.com → ads.example.com → example.com
@@ -215,8 +250,8 @@ pub struct Question {
 }
 
 // разбирает заголовок + первый вопрос; возвращает домен, qtype и смещение
-// конца вопроса. Обрабатывает только запросы (QR=0) без сжатия в QNAME —
-// у вопросов от Windows-резолвера его и не бывает.
+// конца вопроса. Имя читается общим read_name: сжатие QNAME и лимит 255 байт
+// (меток может быть много больше двенадцати), а не «не больше 12 меток».
 pub fn parse_question(buf: &[u8]) -> Option<Question> {
     if buf.len() < 12 {
         return None;
@@ -229,38 +264,34 @@ pub fn parse_question(buf: &[u8]) -> Option<Question> {
     if qd == 0 {
         return None;
     }
-    let mut i = 12;
-    let mut labels: Vec<String> = Vec::new();
-    loop {
-        if i >= buf.len() || labels.len() > 12 {
-            return None; // кривой пакет / петля
-        }
-        let len = buf[i] as usize;
-        if len == 0 {
-            i += 1;
-            break;
-        }
-        if i + 1 + len > buf.len() {
-            return None;
-        }
-        labels.push(String::from_utf8_lossy(&buf[i + 1..i + 1 + len]).to_lowercase());
-        i += 1 + len;
-    }
+    let (domain, i) = up::read_name(buf, 12)?;
     if i + 4 > buf.len() {
         return None;
     }
     let qtype = ((buf[i] as u16) << 8) | buf[i + 1] as u16;
     // i..i+2 = QTYPE, i+2..i+4 = QCLASS
-    let domain = labels.join(".");
     if domain.is_empty() {
         return None;
     }
     Some(Question { domain, qend: i + 4, qtype })
 }
 
-// ответ на заблокированный домен: A → 0.0.0.0, AAAA → ::, остальное NXDOMAIN
+// Ответ на заблокированный домен: A → 0.0.0.0, AAAA → ::, остальное NXDOMAIN.
+// Когда поднята страница блокировки (порт 80), A указывает на 127.0.0.1 с
+// коротким TTL: браузер попадает на страницу и так же быстро освобождает кэш
+// после «Разрешить»
+#[cfg(test)]
 pub fn blocked_response(req: &[u8], q: &Question) -> Vec<u8> {
-    let rd = req[2] & 0x01;
+    blocked_answer(req, q, false)
+}
+
+pub fn blocked_answer(req: &[u8], q: &Question, page: bool) -> Vec<u8> {
+    let rd = req.get(2).map(|byte| byte & 0x01).unwrap_or(0);
+    // Ответ повторяет ровно один вопрос: на пакет с несколькими вопросами
+    // отвечаем отказом, а не подсовываем один вопрос вместо всех
+    if req.len() < 12 || u16::from_be_bytes([req[4], req[5]]) != 1 {
+        return vec![req.get(0).copied().unwrap_or(0), req.get(1).copied().unwrap_or(0), 0x80 | rd, 0x80 | 5, 0, 0, 0, 0, 0, 0, 0, 0];
+    }
     let is_a = q.qtype == 1;
     let is_aaaa = q.qtype == 28;
     let mut out = Vec::with_capacity(q.qend + 28);
@@ -280,7 +311,11 @@ pub fn blocked_response(req: &[u8], q: &Question) -> Vec<u8> {
         out[7] = 1; // ANCOUNT=1
         out.extend_from_slice(&[0xC0, 0x0C]); // указатель на имя из вопроса
         if is_a {
-            out.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 0, 0, 0, 0]);
+            if page {
+                out.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 127, 0, 0, 1]);
+            } else {
+                out.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 0, 0, 0, 0]);
+            }
         } else {
             out.extend_from_slice(&[0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
             out.extend_from_slice(&[0u8; 16]);
@@ -300,6 +335,8 @@ pub struct Ring<T> {
 
 impl<T> Ring<T> {
     fn new(capacity: usize) -> Self {
+        // нулевой буфер иначе рос бы без предела: pop_front нечего вытеснять
+        let capacity = capacity.max(1);
         Ring { rows: VecDeque::with_capacity(capacity), next: 1, capacity }
     }
 
@@ -372,6 +409,12 @@ pub struct Buckets {
     pub quarter: BTreeMap<u64, [u64; 2]>,
     #[serde(default)]
     pub hour: BTreeMap<u64, [u64; 2]>,
+    // Текущая незакрытая минута на момент записи. tick_loop не возвращается,
+    // Drop не выполняется (процесс останавливают taskkill /F) — без этого поля
+    // последняя минута счётчиков терялась при каждой остановке. Старые файлы
+    // без поля читаются как раньше.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<(u64, [u64; 2])>,
 }
 
 pub struct Stats {
@@ -403,9 +446,20 @@ impl Stats {
     fn load(path: &Path) -> Stats {
         let mut stats = Stats::new();
         if let Ok(data) = std::fs::read(path) {
-            if let Ok(buckets) = serde_json::from_slice::<Buckets>(&data) {
+            if let Ok(mut buckets) = serde_json::from_slice::<Buckets>(&data) {
+                // Незакрытая минута из прошлого запуска продолжается, а не теряется
+                if let Some((minute, cur)) = buckets.pending.take() {
+                    stats.minute = minute;
+                    stats.cur = cur;
+                }
                 stats.buckets = buckets;
-                stats.prune(now_ms() / MINUTE_MS);
+                let now_minute = now_ms() / MINUTE_MS;
+                stats.prune(now_minute);
+                // Минута уже не текущая: сворачиваем её сразу, иначе график не
+                // покажет её до первого нового запроса
+                if stats.minute != 0 && stats.minute != now_minute {
+                    stats.close(now_minute);
+                }
             }
         }
         stats
@@ -441,10 +495,27 @@ impl Stats {
     }
 
     fn prune(&mut self, minute: u64) {
+        // Ключи из «будущего» (часы перевели назад) условие key + KEEP > now
+        // сохраняет: вычищаем только реально устаревшее
         let quarter = minute / 15;
         self.buckets.quarter.retain(|key, _| key + QUARTER_KEEP > quarter);
         let hour = minute / 60;
         self.buckets.hour.retain(|key, _| key + HOUR_KEEP > hour);
+    }
+
+    // Текущая минута ещё не закрыта: перед окончательной записью сворачиваем её
+    // в четверть и час, иначе последние счётчики теряются. Только для выхода.
+    fn flush_current(&mut self) {
+        if self.minute == 0 || self.cur == [0, 0] {
+            return;
+        }
+        let quarter = self.buckets.quarter.entry(self.minute / 15).or_default();
+        *quarter = sum(*quarter, self.cur);
+        let hour = self.buckets.hour.entry(self.minute / 60).or_default();
+        *hour = sum(*hour, self.cur);
+        self.cur = [0, 0];
+        // Свёрнутое должно попасть на диск следующим снимком
+        self.dirty = true;
     }
 
     fn at_minute(&self, minute: u64) -> [u64; 2] {
@@ -487,17 +558,33 @@ impl Stats {
         Ok(Series { range: range.to_string(), points, total, blocked })
     }
 
-    fn save(&mut self, path: &Path, force: bool) {
+    // Снимок для записи под замком: проверка «пора ли», и текущая минута
+    // кладётся в pending. Сам диск пишется уже без замка (tick_loop/Drop),
+    // чтобы record() на горячем пути DNS не ждал sync_all.
+    fn take_snapshot(&mut self, force: bool) -> Option<Buckets> {
         if !self.dirty || (!force && self.saved.elapsed() < STATS_EVERY) {
-            return;
+            return None;
         }
         self.prune(self.minute.max(1));
-        match crate::store::atomic_write_json(path, &self.buckets) {
-            Ok(()) => {
-                self.dirty = false;
-                self.saved = Instant::now();
+        let mut snapshot = self.buckets.clone();
+        snapshot.pending = (self.minute != 0 && self.cur != [0, 0]).then_some((self.minute, self.cur));
+        self.dirty = false;
+        self.saved = Instant::now();
+        Some(snapshot)
+    }
+}
+
+// Запись снимка счётчиков на диск без замка stats: горячий путь DNS не ждёт
+// sync_all. Неудача возвращает dirty, чтобы следующий тик повторил.
+fn write_stats(path: &Path, buckets: &Buckets, stats: Option<&Mutex<Stats>>) {
+    if let Err(error) = crate::store::atomic_write_json(path, buckets) {
+        log_add("adsdns", &format!("счётчики графика не записаны: {}", error));
+        if let Some(stats) = stats {
+            if let Ok(mut stats) = stats.try_lock() {
+                // Неудача не считается сохранением: следующий тик повторит
+                stats.dirty = true;
+                stats.saved = stats.saved.checked_sub(STATS_EVERY).unwrap_or(stats.saved);
             }
-            Err(error) => log_add("adsdns", &format!("счётчики графика не записаны: {}", error)),
         }
     }
 }
@@ -536,9 +623,13 @@ impl Link {
 
 // ---------- движок ----------
 
-struct InFlight<'a>(&'a AtomicUsize);
+// Держит счётчик занятых обработчиков и освобождает его при выходе. Arc —
+// чтобы пропуск занимался до spawn потока и переезжал в поток. Используется и
+// для in_flight, и для лимитов соединений управления/страницы (RAII: паника
+// обработчика не съедает слот навсегда).
+struct InFlight(Arc<AtomicUsize>);
 
-impl Drop for InFlight<'_> {
+impl Drop for InFlight {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -570,10 +661,12 @@ pub struct Engine {
     stamp: Mutex<Stamp>,
     reload_lock: Mutex<()>,
     probing: AtomicBool,
-    in_flight: AtomicUsize,
+    in_flight: Arc<AtomicUsize>,
     // проверять новый сервер при применении правил; включается в теле процесса
     // резолвера — тесты работают без сети
     warm_up_on_reload: AtomicBool,
+    // «Разрешить один раз»: домен → до какого времени пропускать (мс). Только в памяти
+    passes: Mutex<HashMap<String, u64>>,
 }
 
 impl Engine {
@@ -596,8 +689,9 @@ impl Engine {
             stamp: Mutex::new((None, None, None)),
             reload_lock: Mutex::new(()),
             probing: AtomicBool::new(false),
-            in_flight: AtomicUsize::new(0),
+            in_flight: Arc::new(AtomicUsize::new(0)),
             warm_up_on_reload: AtomicBool::new(false),
+            passes: Mutex::new(HashMap::new()),
             tools,
         }
     }
@@ -609,7 +703,8 @@ impl Engine {
         }
         let line = format!("{} {}", chrono::Local::now().format("%H:%M:%S"), text);
         self.events.lock().unwrap_or_else(|e| e.into_inner()).push_with(|id| Event { id, text: line.clone() });
-        log_add("adsdns", text);
+        // log_add здесь не пишем: резолвер — отдельный процесс, его буфер логов
+        // никто не видит; события забирает основной процесс по каналу управления
     }
 
     fn set_logging(&self, on: bool) {
@@ -648,6 +743,19 @@ impl Engine {
         let previous = self.rules.read().unwrap_or_else(|e| e.into_inner()).clone();
         self.set_logging(fresh.logging);
         self.install(Arc::clone(&fresh));
+        // Состояние прежних апстримов (предохранитель, кэш адресов, клиенты,
+        // пул DoT) больше не нужно: иначе карты копились бы с каждой перезагрузкой
+        self.ex.retain_upstreams(&fresh.upstreams);
+        // Включённая категория, чей список не распаковался, молча ничего не
+        // блокирует — говорим об этом событием, а не только пустым размером
+        for category in 0..RULES_CATEGORY {
+            if fresh.enabled(category) && category_list(category).is_some_and(DomainList::failed) {
+                self.event(&format!(
+                    "список «{}» не распаковался и считается пустым ({})",
+                    cfg::CATEGORIES[category].0, LIST_FILES[category]
+                ));
+            }
+        }
         // Другая цепочка апстримов: состояние канала относилось к прежней —
         // вкладка покажет «—», пока через новый сервер не пройдёт запрос
         self.ready.store(true, Ordering::Release);
@@ -688,13 +796,27 @@ impl Engine {
     // Только выбранный сервер и его обычный DNS: на все резервы ушло бы время,
     // когда сети нет вовсе.
     fn warm_up(&self, rules: &RuleSet) {
-        let head: Vec<Upstream> = rules.upstreams.iter().filter(|u| u.tier <= 1).cloned().collect();
+        // Индексы head отсчитываются от ФИЛЬТРОВАННОГО списка, а note_link
+        // ищет апстрим в полном rules.upstreams: запоминаем соответствие, иначе
+        // подпись канала указывала бы на чужой сервер при любом изменении
+        // порядка в upstreams()
+        let head_with_index: Vec<(usize, Upstream)> = rules
+            .upstreams
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u.tier <= 1)
+            .map(|(index, u)| (index, u.clone()))
+            .collect();
+        let head: Vec<Upstream> = head_with_index.iter().map(|(_, u)| u.clone()).collect();
         if head.is_empty() {
             return;
         }
         let outcome = self.ex.exchange(&head, &up::build_query(0x5eed, "example.com", 1));
         self.take_notes();
-        if let Some(outcome) = outcome {
+        if let Some(mut outcome) = outcome {
+            if let Some((index, _)) = head_with_index.get(outcome.index) {
+                outcome.index = *index;
+            }
             self.note_link(rules, &outcome);
         }
     }
@@ -724,37 +846,56 @@ impl Engine {
                     });
                 }
             }
-            if let Ok(mut stats) = self.stats.try_lock() {
-                stats.save(&self.stats_path, false);
+            // Снимок под замком, запись на диск — без него
+            let snapshot = self.stats.try_lock().ok().and_then(|mut stats| stats.take_snapshot(false));
+            if let Some(buckets) = snapshot {
+                write_stats(&self.stats_path, &buckets, Some(&self.stats));
             }
             self.take_notes();
             std::thread::sleep(TICK);
         }
     }
 
-    // Один запрос: ответ или None (некуда переслать / пакет битый / перегрузка)
-    pub fn handle(&self, req: &[u8]) -> Option<Vec<u8>> {
-        let q = parse_question(req)?;
+    // Занять место обработчика. Проверка до spawn потока: иначе перегрузка
+    // сначала создавала бы поток на каждый пакет.
+    fn try_enter(&self) -> Option<InFlight> {
         if self.in_flight.fetch_add(1, Ordering::Relaxed) >= MAX_IN_FLIGHT {
             self.in_flight.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
-        let _guard = InFlight(&self.in_flight);
+        Some(InFlight(self.in_flight.clone()))
+    }
+
+    // Один запрос: ответ или None (некуда переслать / пакет битый / перегрузка).
+    // Серверы занимают место до spawn и зовут handle_with; handle остаётся
+    // публичной точкой входа для тестов и будущих вызывающих.
+    #[allow(dead_code)]
+    pub fn handle(&self, req: &[u8]) -> Option<Vec<u8>> {
+        let guard = self.try_enter()?;
+        self.handle_with(req, guard)
+    }
+
+    // Место обработчика уже занято (сервер проверил лимит до spawn)
+    fn handle_with(&self, req: &[u8], _guard: InFlight) -> Option<Vec<u8>> {
+        let q = parse_question(req)?;
         let started = Instant::now();
         let now = now_ms();
         let rules = self.rules.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let (response, category, via) = match rules.decide(&q.domain, now) {
-            Some(category) => (blocked_response(req, &q), Some(category), None),
+        let page = crate::dnsblock::PAGE.load(Ordering::Relaxed);
+        // «Разрешить один раз»: пока окно пропуска не истекло, домен идёт к апстриму
+        let passed = self.passed(&q.domain);
+        let (response, category, via) = match rules.decide(&q.domain, now).filter(|_| !passed) {
+            Some(category) => (blocked_answer(req, &q, page), Some(category), None),
             None => {
                 let outcome = self.ex.exchange(&rules.upstreams, req)?;
                 self.take_notes();
                 self.note_link(&rules, &outcome);
                 // Списки новых версий рассчитаны на блокировку цели CNAME
-                let hit = up::cname_targets(&outcome.response)
+                let hit = if passed { None } else { up::cname_targets(&outcome.response)
                     .into_iter()
-                    .find_map(|target| rules.decide(&target, now).map(|category| (category, target)));
+                    .find_map(|target| rules.decide(&target, now).map(|category| (category, target))) };
                 match hit {
-                    Some((category, target)) => (blocked_response(req, &q), Some(category), Some(target)),
+                    Some((category, target)) => (blocked_answer(req, &q, page), Some(category), Some(target)),
                     None => (outcome.response, None, None),
                 }
             }
@@ -807,6 +948,35 @@ impl Engine {
         }
     }
 
+    // Пропуск на время: действует на домен и его поддомены, в файл не пишется
+    pub fn pass(&self, domain: &str, ms: u64) {
+        let now = now_ms();
+        let mut passes = self.passes.lock().unwrap_or_else(|e| e.into_inner());
+        passes.retain(|_, until| *until > now);
+        passes.insert(domain.to_string(), now + ms);
+    }
+
+    fn passed(&self, domain: &str) -> bool {
+        let now = now_ms();
+        let passes = self.passes.lock().unwrap_or_else(|e| e.into_inner());
+        // без format! на каждую запись: точное имя или поддомен через точку
+        passes.iter().any(|(passed, until)| *until > now && (
+            domain == passed
+                || (domain.len() > passed.len()
+                    && domain.ends_with(passed.as_str())
+                    && domain.as_bytes()[domain.len() - passed.len() - 1] == b'.')
+        ))
+    }
+
+    // Решение о блокировке для страницы блокировки: категория и активный профиль
+    pub fn decide(&self, domain: &str) -> Option<(u8, String)> {
+        if self.passed(domain) {
+            return None;
+        }
+        let rules = self.rules.read().unwrap_or_else(|e| e.into_inner()).clone();
+        rules.decide(domain, now_ms()).map(|category| (category, rules.profile.name.clone()))
+    }
+
     fn snapshot(&self) -> Value {
         let rules = self.rules.read().unwrap_or_else(|e| e.into_inner()).clone();
         let penalized = self.ex.penalized();
@@ -815,6 +985,7 @@ impl Engine {
                 "enabled": rules.enabled(category),
                 "loaded": category_list(category).is_some(),
                 "size": category_list(category).map(DomainList::len).unwrap_or(0),
+                "failed": category_list(category).is_some_and(DomainList::failed),
             }))
             .collect::<Vec<_>>();
         let upstreams = rules.upstreams
@@ -853,7 +1024,7 @@ impl Engine {
 
     // Управляющий сокет: одна команда — JSON в одной строке, ответ так же
     fn control(&self, request: &Value, token: &str) -> Value {
-        if request.get("token").and_then(Value::as_str) != Some(token) {
+        if !token_matches(request.get("token").and_then(Value::as_str), token) {
             return json!({"ok": false, "error": "неверный токен"});
         }
         match request.get("cmd").and_then(Value::as_str).unwrap_or("") {
@@ -893,13 +1064,60 @@ impl Engine {
                 self.set_logging(on);
                 json!({"ok": true, "logging": on})
             }
+            // страница блокировки спрашивает: этот домен заблокирован и чем
+            "decide" => {
+                let Some(domain) = request.get("domain").and_then(Value::as_str).and_then(cfg::normalize_domain) else {
+                    return json!({"ok": false, "error": "некорректный домен"});
+                };
+                match self.decide(&domain) {
+                    Some((category, profile)) => json!({"ok": true, "blocked": true, "category": category, "profile": profile}),
+                    None => json!({"ok": true, "blocked": false}),
+                }
+            }
+            // «Разрешить один раз»: пропустить домен на ms миллисекунд (по умолчанию 2 минуты)
+            "pass" => {
+                let Some(domain) = request.get("domain").and_then(Value::as_str).and_then(cfg::normalize_domain) else {
+                    return json!({"ok": false, "error": "некорректный домен"});
+                };
+                let ms = request.get("ms").and_then(Value::as_u64).unwrap_or(120_000).min(30 * 60_000);
+                self.pass(&domain, ms);
+                json!({"ok": true})
+            }
             other => json!({"ok": false, "error": format!("неизвестная команда {}", other)}),
+        }
+    }
+}
+
+// Остановка по-хорошему (не taskkill /F): последние счётчики графика
+// дописываются на диск. В рабочем процессе сюда не доходит (tick_loop -> !),
+// а принудительное завершение деструкторы не вызывает — поэтому текущая минута
+// дополнительно сохраняется снимками tick_loop (поле pending в Buckets).
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let snapshot = {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.flush_current();
+            stats.take_snapshot(true)
+        };
+        if let Some(buckets) = snapshot {
+            write_stats(&self.stats_path, &buckets, Some(&self.stats));
         }
     }
 }
 
 fn elapsed_ms(from: Instant) -> u128 {
     from.elapsed().as_millis()
+}
+
+// Сравнение токена без раннего выхода: длина и содержимое не дают по времени
+// угадывать секрет посимвольно (subtle в зависимостях нет)
+fn token_matches(given: Option<&str>, expected: &str) -> bool {
+    let Some(given) = given else { return false };
+    let (given, expected) = (given.as_bytes(), expected.as_bytes());
+    if given.len() != expected.len() {
+        return false;
+    }
+    given.iter().zip(expected).fold(0u8, |acc, (a, b)| acc | (*a ^ *b)) == 0
 }
 
 // «1 список, 2 списка, 5 списков» для строк журнала
@@ -925,13 +1143,16 @@ fn serve_udp(sock: UdpSocket, engine: Arc<Engine>) {
         if n < 12 {
             continue;
         }
+        // Место занимается до spawn: под перегрузкой пакет теряется, а не
+        // превращается в новый поток
+        let Some(guard) = engine.try_enter() else { continue };
         // каждый запрос в своём потоке: медленный апстрим не задерживает
         // остальные запросы (обмен — до нескольких секунд на всю цепочку)
         let req = buf[..n].to_vec();
         let engine = engine.clone();
         let sock = sock.clone();
         std::thread::spawn(move || {
-            if let Some(resp) = engine.handle(&req) {
+            if let Some(resp) = engine.handle_with(&req, guard) {
                 let _ = sock.send_to(&resp, peer);
             }
         });
@@ -942,6 +1163,8 @@ fn serve_udp(sock: UdpSocket, engine: Arc<Engine>) {
 // «большие» ответы отваливались бы)
 fn serve_tcp(listener: TcpListener, engine: Arc<Engine>) {
     for stream in listener.incoming().flatten() {
+        // Лимит проверяется до spawn, как и для UDP
+        let Some(guard) = engine.try_enter() else { continue };
         let engine = engine.clone();
         std::thread::spawn(move || {
             let mut s = stream;
@@ -952,15 +1175,18 @@ fn serve_tcp(listener: TcpListener, engine: Arc<Engine>) {
                 return;
             }
             let n = ((len2[0] as usize) << 8) | len2[1] as usize;
-            if n == 0 || n > 8192 {
+            // Длина TCP-кадра DNS — 16 бит: до 65535 байт (EDNS, DNSSEC, padding).
+            // Прежний лимит 8192 молча рвал соединение для больших запросов.
+            if n == 0 {
                 return;
             }
             let mut req = vec![0u8; n];
             if s.read_exact(&mut req).is_err() {
                 return;
             }
-            let Some(resp) = engine.handle(&req) else { return };
+            let Some(resp) = engine.handle_with(&req, guard) else { return };
             if resp.len() > 0xFFFF {
+                engine.event(&format!("ответ {} байт не помещается в TCP-кадр и не отправлен", resp.len()));
                 return;
             }
             let mut out = Vec::with_capacity(resp.len() + 2);
@@ -972,11 +1198,24 @@ fn serve_tcp(listener: TcpListener, engine: Arc<Engine>) {
     }
 }
 
+const CONTROL_CONNS_MAX: usize = 16;
+
 fn control_loop(listener: TcpListener, engine: Arc<Engine>, token: String) {
+    let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
+        // Как у serve_page: число обработчиков управления ограничено
+        if open.load(Ordering::Relaxed) >= CONTROL_CONNS_MAX {
+            continue;
+        }
+        open.fetch_add(1, Ordering::Relaxed);
+        // Слот освобождает Drop (InFlight), а не конец замыкания: паника в
+        // обработчике иначе навсегда съедала бы слот и после 16 паник канал
+        // переставал бы принимать соединения
+        let slot = InFlight(open.clone());
         let engine = engine.clone();
         let token = token.clone();
         std::thread::spawn(move || {
+            let _slot = slot;
             let mut stream = stream;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -998,6 +1237,133 @@ fn read_line(stream: &TcpStream) -> Option<String> {
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     (line.ends_with('\n') && line.len() as u64 <= CONTROL_LINE).then_some(line)
+}
+
+// ---------- страница блокировки для http:// ----------
+
+const PAGE_WAIT: Duration = Duration::from_secs(5);
+const PAGE_REQUEST_MAX: u64 = 8 << 10;
+const PAGE_CONNS_MAX: usize = 64;
+
+fn serve_page(listener: TcpListener, engine: Arc<Engine>) {
+    let open = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming().flatten() {
+        if open.load(Ordering::Relaxed) >= PAGE_CONNS_MAX {
+            continue; // перегрузка: соединение закроется по таймауту без ответа
+        }
+        open.fetch_add(1, Ordering::Relaxed);
+        // Слот освобождает Drop (InFlight): паника в обработчике страницы не
+        // должна навсегда уменьшать лимит соединений
+        let slot = InFlight(open.clone());
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            let _slot = slot;
+            page_request(stream, engine);
+        });
+    }
+}
+
+fn page_request(mut stream: TcpStream, engine: Arc<Engine>) {
+    let _ = stream.set_read_timeout(Some(PAGE_WAIT));
+    let _ = stream.set_write_timeout(Some(PAGE_WAIT));
+    let Ok(reader) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(reader.take(PAGE_REQUEST_MAX + 1));
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 { return; }
+    let mut parts = line.split_whitespace();
+    let Some(method) = parts.next() else { return };
+    let Some(target) = parts.next() else { return };
+    if parts.next().is_none() { return; } // метод, путь и версия протокола
+    let (method, target) = (method.to_string(), target.to_string());
+    let (mut host, mut token, mut dest, mut mode, mut accept) = (String::new(), String::new(), None, None, None);
+    for _ in 0..64 {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
+        let header = line.trim();
+        if header.is_empty() { break; }
+        let Some((name, value)) = header.split_once(':') else { continue };
+        let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+        match name.as_str() {
+            "host" => host = value.to_ascii_lowercase(),
+            "sec-fetch-dest" => dest = Some(value.to_string()),
+            "sec-fetch-mode" => mode = Some(value.to_string()),
+            "accept" => accept = Some(value.to_string()),
+            n if n == crate::dnsblock::TOKEN_HEADER => token = value.to_string(),
+            _ => {}
+        }
+    }
+    // хост без порта и точки на конце; путь целиком (с запросом) — его проверит safe_url
+    let host = host.split(':').next().unwrap_or("").trim_end_matches('.').to_string();
+    let bytes = page_response(&engine, &method, &target, &host, &token,
+        dest.as_deref(), mode.as_deref(), accept.as_deref());
+    let _ = stream.write_all(&bytes);
+}
+
+// Ответ без сокета — чистая функция для тестов
+fn page_response(engine: &Engine, method: &str, path: &str, host: &str, token: &str,
+                 dest: Option<&str>, mode: Option<&str>, accept: Option<&str>) -> Vec<u8> {
+    use crate::dnsblock as block;
+    let not_found = || block::http_response(404, "Not Found", "Sentor DNS", "text/plain; charset=utf-8", false);
+    // «Разрешить» (навсегда) и «Разрешить один раз» (на 2 минуты): ключ действителен
+    // только для своего домена
+    if method == "POST" && (path == block::ALLOW_PATH || path == block::ALLOW_ONCE_PATH) {
+        let once = path == block::ALLOW_ONCE_PATH;
+        return match cfg::normalize_domain(host) {
+            Some(domain) if block::valid(token, &domain) => {
+                let applied = if once {
+                    engine.pass(&domain, block::PASS_MS);
+                    Ok(())
+                } else {
+                    allow_file(engine, &domain)
+                };
+                match applied {
+                    Ok(()) => {
+                        block::spend(token);
+                        block::flush();
+                        block::http_response(200, "OK", "{\"ok\":true}", "application/json", false)
+                    }
+                    Err(error) => block::http_response(block::STATUS, "Forbidden", &json!({"error": error}).to_string(), "application/json", false),
+                }
+            }
+            _ => block::http_response(block::STATUS, "Forbidden", "{\"error\":\"ключ истёк — обновите страницу\"}", "application/json", false),
+        };
+    }
+    let Some(domain) = cfg::normalize_domain(host) else { return not_found() };
+    let navigate = block::navigation(dest, mode, accept, method);
+    match engine.decide(&domain) {
+        Some((category, profile)) if navigate => {
+            let issued = block::issue(&domain);
+            let url = block::safe_url(false, &domain, path);
+            let html = block::render(&block::Page { domain: &domain, category, profile: &profile, url: url.as_deref() }, &issued);
+            block::http_response(block::STATUS, "Forbidden", &html, "text/html; charset=utf-8", true)
+        }
+        Some(_) => block::http_response(block::STATUS, "Forbidden", "", "text/plain; charset=utf-8", false),
+        // домен уже разрешили, а браузер держит старый ответ DNS
+        None if navigate && block::recent(&domain) => {
+            let url = block::safe_url(false, &domain, path);
+            let html = block::waiting(&domain, url.as_deref());
+            block::http_response(200, "OK", &html, "text/html; charset=utf-8", true)
+        }
+        None => not_found(),
+    }
+}
+
+// «Разрешить» со страницы http://: правило в файл без AppState — резолвер сам
+// применит правку (reload) и сбросит кэш Windows
+fn allow_file(engine: &Engine, domain: &str) -> Result<(), String> {
+    {
+        // Межпроцессный замок на dns.json: резолвер и основной процесс не должны
+        // перетирать чужие правки. Держим только вокруг read-modify-write.
+        let _guard = crate::dns::lock_dns_file(&engine.tools)?;
+        let mut config = DnsConfig::load(&engine.tools);
+        config.prune_rules(now_ms());
+        config.profile_mut().set_rule(domain, cfg::RULE_ALLOW, now_ms());
+        config.normalize();
+        config.save(&engine.tools)?;
+    }
+    // Перезагрузка может грузить списки: выполняется после сохранения и без замка
+    engine.reload(true, false);
+    Ok(())
 }
 
 // ---------- клиент канала управления (основной процесс) ----------
@@ -1073,12 +1439,16 @@ pub fn run(tools: PathBuf) {
     let engine = Arc::new(Engine::new(tools.clone()));
     engine.warm_up_on_reload.store(true, Ordering::Relaxed);
     let mut udp = Vec::new();
+    let mut udp6 = false;
     match UdpSocket::bind(("127.0.0.1", PORT)) {
         Ok(s) => udp.push(s),
         Err(e) => engine.event(&format!("127.0.0.1:53 не занять: {}", e)),
     }
     match UdpSocket::bind(("[::1]", PORT)) {
-        Ok(s) => udp.push(s),
+        Ok(s) => {
+            udp6 = true;
+            udp.push(s);
+        }
         Err(e) => engine.event(&format!("[::1]:53 не занять: {}", e)),
     }
     if udp.is_empty() {
@@ -1093,19 +1463,37 @@ pub fn run(tools: PathBuf) {
         let control = token.clone();
         std::thread::spawn(move || control_loop(listener, engine, control));
     }
+    let mut tcp6 = false;
     for addr in ["127.0.0.1:53", "[::1]:53"] {
         match TcpListener::bind(addr) {
             Ok(l) => {
+                if addr.starts_with("[::") {
+                    tcp6 = true;
+                }
                 let engine = engine.clone();
                 std::thread::spawn(move || serve_tcp(l, engine));
             }
             Err(e) => engine.event(&format!("TCP {}: {}", addr, e)),
         }
     }
+    // Страница блокировки для http://: заблокированные имена получают 127.0.0.1.
+    // Порт занят (свой веб-сервер) — остаётся прежний блок 0.0.0.0
+    match TcpListener::bind("127.0.0.1:80") {
+        Ok(listener) => {
+            crate::dnsblock::PAGE.store(true, Ordering::Relaxed);
+            engine.event("страница блокировки доступна на http://127.0.0.1 (порт 80)");
+            let server = engine.clone();
+            std::thread::spawn(move || serve_page(listener, server));
+        }
+        Err(e) => engine.event(&format!("порт 80 занят — своей страницы для http:// не будет ({})", e)),
+    }
     {
+        // ::1 считаем рабочим, только если слушают оба сокета — UDP и TCP:
+        // адаптерам он прописывается как основной DNS и должен отвечать
+        let listen6 = udp6 && tcp6;
         let heartbeat = tools.clone();
         std::thread::spawn(move || loop {
-            crate::adsdns::write_heartbeat(&heartbeat, port, &token);
+            crate::adsdns::write_heartbeat(&heartbeat, port, &token, listen6);
             std::thread::sleep(TICK);
         });
     }
@@ -1233,8 +1621,8 @@ mod tests {
             ("ads_multi_normal.lst.gz", 177_837, "0--d.com", "zzzmxvoxooaat.site"),
             ("ads_multi_pro.lst.gz", 236_496, "0--4.com", "zzzoraclecloudsupportp07e10-img-enh-cdn.eloquademos.com"),
             ("ads_tif.lst.gz", 848_300, "0-0-0-0-0-0-0-0-0-0-0-0-0-1-0-0-0-0-0-0-0-0-0-0-0-0-0.info", "zzzzubkova.ru"),
-            ("ads_gambling.lst.gz", 720_629, "0-10-7.casino", "zzzzz7777.com"),
             ("ads_phishing.lst.gz", 151_070, "0-ilxrc-w285.p9bckp.sbs", "zzzea2.wallperfect.pl"),
+            ("ads_gambling.lst.gz", 720_629, "0-10-7.casino", "zzzzz7777.com"),
         ];
         assert_eq!(LIST_FILES.len(), expected.len());
         for (category, (file, count, first, last)) in expected.iter().enumerate() {
@@ -1248,9 +1636,29 @@ mod tests {
         assert!(category_list(0).is_some());
         assert!(category_list(RULES_CATEGORY).is_none(), "у «Моих правил» списка нет");
         // Суффикс-матч не цепляет «похожее» имя: notexample.com ≠ example.com
-        let probe = DomainList { text: "", set: HashSet::from_iter(["example.com"]) };
+        let probe = DomainList { text: "", set: HashSet::from_iter(["example.com"]), failed: false };
         assert!(probe.contains("a.example.com") && probe.contains("example.com"));
         assert!(!probe.contains("notexample.com") && !probe.contains("xexample.com") && !probe.contains("com"));
+    }
+
+    #[test]
+    fn list_files_follow_the_category_order() {
+        // Индексы LIST_FILES должны совпадать с CATEGORIES[dnsconfig]
+        assert_eq!((cfg::CATEGORIES[3].0, LIST_FILES[3]), ("Фишинговые сайты", "ads_phishing.lst.gz"));
+        assert_eq!((cfg::CATEGORIES[4].0, LIST_FILES[4]), ("Азартные игры", "ads_gambling.lst.gz"));
+    }
+
+    #[test]
+    fn list_lines_are_normalized_like_route_rules() {
+        assert_eq!(list_domain("Ads.Example.COM\r"), Some("ads.example.com".into()));
+        assert_eq!(list_domain("*.wild.example.com"), Some("wild.example.com".into()));
+        assert_eq!(list_domain("domain:sub.example.com # заметка"), Some("sub.example.com".into()));
+        assert_eq!(list_domain("0.0.0.0 hosts.example.com"), Some("hosts.example.com".into()));
+        assert_eq!(list_domain("127.0.0.1 local.example"), Some("local.example".into()));
+        assert_eq!(list_domain("# comment"), None);
+        assert_eq!(list_domain("1.2.3.4"), None, "IP в списке доменов не нужен");
+        assert_eq!(list_domain("1.2.3.4/24"), None);
+        assert_eq!(list_domain(""), None);
     }
 
     #[test]
@@ -1286,6 +1694,20 @@ mod tests {
         huge[12] = 200;
         assert!(parse_question(&huge).is_none(), "метка длиннее пакета");
         assert_eq!(qtype_of(&query("a.example", 28)), 28);
+        // Больше 12 меток — легальное имя (лимит 255 байт, а не число меток)
+        let many = (0..13).map(|i| format!("l{}", i)).collect::<Vec<_>>().join(".");
+        assert_eq!(parse_question(&query(&many, 1)).unwrap().domain, many);
+        // Сжатие QNAME: указатель на имя «abc», случайно лежащее в ID заголовка
+        let mut compressed = vec![0x03, b'a', b'b', b'c', 0, 1, 0, 0, 0, 0, 0, 0];
+        compressed.extend_from_slice(&[0xC0, 0x00, 0, 1, 0, 1]);
+        let q = parse_question(&compressed).unwrap();
+        assert_eq!((q.domain.as_str(), q.qtype, q.qend), ("abc", 1, 18));
+        // На пакет с двумя вопросами ответ-блокировка не подсовывает первый
+        let mut two = req.clone();
+        two[5] = 2;
+        let refused = blocked_response(&two, &parse_question(&two).unwrap());
+        assert_eq!(&refused[4..6], &[0, 0], "QDCOUNT=0");
+        assert_eq!(refused[3] & 0x0F, 5, "REFUSED");
     }
 
     fn qtype_of(packet: &[u8]) -> u16 {
@@ -1367,6 +1789,15 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_capacity_ring_keeps_one_row() {
+        // Ring::new(0) не должен расти без предела
+        let mut ring: Ring<u64> = Ring::new(0);
+        ring.push_with(|id| id);
+        ring.push_with(|id| id);
+        assert_eq!(ring.rows.iter().copied().collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
     fn stats_build_series_for_every_range() {
         let mut stats = Stats::new();
         assert_eq!(stats.series("1h", 1_000).unwrap().total, 0, "запросов ещё не было");
@@ -1415,13 +1846,13 @@ mod tests {
         let path = dir.join("dns_stats.json");
         let mut stats = Stats::new();
         stats.add(5, true);
-        stats.save(&path, false);
-        assert!(!path.exists(), "без forced запись не чаще раза в минуту");
-        stats.save(&path, true);
+        assert!(stats.take_snapshot(false).is_none(), "без forced запись не чаще раза в минуту");
+        let snapshot = stats.take_snapshot(true).unwrap();
+        write_stats(&path, &snapshot, None);
         assert!(path.exists());
-        // В файле только счётчики: ни доменов, ни чего-либо ещё кроме имён двух полей
+        // В файле только счётчики: ни доменов, ни чего-либо ещё кроме полей счётчиков
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.replace("quarter", "").replace("hour", "").chars().filter(|c| c.is_ascii_alphabetic()).count(), 0, "{:?}", text);
+        assert_eq!(text.replace("quarter", "").replace("hour", "").replace("pending", "").chars().filter(|c| c.is_ascii_alphabetic()).count(), 0, "{:?}", text);
 
         let base = now_ms() / MINUTE_MS - 120; // два часа назад
         let mut stats = Stats::new();
@@ -1430,17 +1861,72 @@ mod tests {
         }
         // последний запрос закрывает тридцатую минуту
         stats.add(base + 100, false);
-        stats.save(&path, true);
+        let snapshot = stats.take_snapshot(true).unwrap();
+        write_stats(&path, &snapshot, None);
         let loaded = Stats::load(&path);
         assert!(!loaded.dirty);
-        assert_eq!(loaded.buckets.quarter.values().map(|v| v[0]).sum::<u64>(), 30);
+        assert_eq!(loaded.buckets.quarter.values().map(|v| v[0]).sum::<u64>(), 31, "30 закрытых минут + восстановленная незакрытая");
         assert_eq!(loaded.buckets.hour.values().map(|v| v[1]).sum::<u64>(), 10);
         let day = loaded.series("24h", base + 100).unwrap();
-        assert_eq!((day.total, day.blocked), (30, 10), "незакрытая минута в файл не попадает");
+        // Незакрытая минута теперь тоже сохраняется (в pending) и не теряется
+        assert_eq!((day.total, day.blocked), (31, 10));
         // битый файл не мешает
         std::fs::write(&path, b"{broken").unwrap();
         assert_eq!(Stats::load(&path).series("24h", base + 100).unwrap().total, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruning_does_not_drop_buckets_from_the_future() {
+        // Часы перевели назад: уже собранные четверти и часы не вычищаются
+        let mut stats = Stats::new();
+        stats.add(1_000_000, false);
+        stats.add(1_000_001, false); // первая минута закрыта в buckets
+        stats.prune(500_000);
+        assert!(stats.buckets.quarter.contains_key(&(1_000_000 / 15)));
+        assert!(stats.buckets.hour.contains_key(&(1_000_000 / 60)));
+    }
+
+    #[test]
+    fn the_current_minute_is_saved_without_drop() {
+        // Процесс останавливают taskkill /F: Drop не выполняется. Снимок,
+        // который делает tick_loop, должен сохранить и незакрытую минуту.
+        let dir = temp_dir("pending");
+        let path = dir.join("dns_stats.json");
+        let minute = now_ms() / MINUTE_MS;
+        let mut stats = Stats::new();
+        stats.add(minute, true);
+        let snapshot = stats.take_snapshot(true).unwrap();
+        assert_eq!(snapshot.pending, Some((minute, [1, 1])));
+        write_stats(&path, &snapshot, None);
+        let loaded = Stats::load(&path);
+        assert_eq!(loaded.series("24h", minute).unwrap().total, 1, "минута пережила перезапуск без Drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counters_are_flushed_when_the_engine_is_dropped() {
+        let dir = temp_dir("drop");
+        let engine = Engine::new(dir.clone());
+        engine.record(&parse_question(&query("x.example", 1)).unwrap(), None, None, 1);
+        drop(engine);
+        let saved = Stats::load(&crate::paths::dns_stats_path(&dir));
+        // Ряд «1 час» строится из поминутного буфера в памяти и в файл не пишется:
+        // проверяем по «24 часа», куда flush_current() сворачивает незакрытую минуту.
+        assert_eq!(saved.series("24h", now_ms() / MINUTE_MS).unwrap().total, 1, "незакрытая минута дописана");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_in_flight_limit_is_checked_before_work_starts() {
+        let engine = engine_with(ruleset(vec![], vec![], &[]), "limit");
+        let mut guards = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT {
+            guards.push(engine.try_enter().expect("место есть"));
+        }
+        assert!(engine.try_enter().is_none(), "лимит достигнут");
+        guards.pop();
+        assert!(engine.try_enter().is_some(), "место освободилось");
     }
 
     #[test]
@@ -1563,6 +2049,15 @@ mod tests {
         assert_eq!(plural(11, "домен", "домена", "доменов"), "11 доменов");
         assert_eq!(plural(21, "апстрим", "апстрима", "апстримов"), "21 апстрим");
         assert_eq!(plural(112, "домен", "домена", "доменов"), "112 доменов");
+    }
+
+    #[test]
+    fn tokens_are_compared_without_early_exit() {
+        assert!(token_matches(Some("abc"), "abc"));
+        assert!(!token_matches(Some("abd"), "abc"));
+        assert!(!token_matches(Some("ab"), "abc"));
+        assert!(!token_matches(None, "abc"));
+        assert!(token_matches(Some(""), ""));
     }
 
     #[test]
@@ -1712,7 +2207,100 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
         assert_eq!(engine.link.read().unwrap().upstream, "dns:127.0.0.1");
         assert_eq!(engine.link.read().unwrap().mode, "plain");
-        assert_eq!(engine.ex.penalized(), vec![failed], "неудача остаётся при прежнем порту");
+        // Старый ключ (с прежним портом) вычищен вместе с записями исчезнувшего
+        // апстрима, а новый не наказан: пропуск по порту не наследуется.
+        assert!(engine.ex.penalized().is_empty(), "другой порт не наследует пропуск");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_answers_point_to_the_block_page() {
+        let req = query("ads.example.com", 1);
+        let q = parse_question(&req).unwrap();
+        let plain = blocked_response(&req, &q);
+        assert_eq!(up::address_answers(&plain), vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)]);
+        let page = blocked_answer(&req, &q, true);
+        assert_eq!(up::address_answers(&page), vec![IpAddr::from([127, 0, 0, 1])], "A ведёт на страницу блокировки");
+        let ttl = u32::from_be_bytes([page[q.qend + 6], page[q.qend + 7], page[q.qend + 8], page[q.qend + 9]]);
+        assert_eq!(ttl, 5, "короткий TTL: «Разрешить» не должно ждать минуту в кэше");
+        assert_eq!(plain[q.qend + 6..q.qend + 10], [0, 0, 0, 60], "без страницы — прежний TTL");
+        let aaaa_req = query("ads.example.com", 28);
+        let aaaa = blocked_answer(&aaaa_req, &parse_question(&aaaa_req).unwrap(), true);
+        assert_eq!(up::address_answers(&aaaa), vec![IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)], "AAAA остаётся пустым");
+    }
+
+    #[test]
+    fn one_time_pass_skips_blocking_until_it_expires() {
+        let engine = engine_with(ruleset(vec![], vec![rule("blocked.example", RULE_BLOCK, 0)], &[]), "pass");
+        assert!(engine.decide("blocked.example").is_some());
+        engine.pass("blocked.example", 60_000);
+        assert!(engine.decide("blocked.example").is_none(), "пропуск действует на домен");
+        assert!(engine.decide("x.blocked.example").is_none(), "и на поддомены");
+        engine.pass("blocked.example", 0);
+        assert!(engine.decide("blocked.example").is_some(), "окно истекло — снова блок");
+        let answer = engine.control(&json!({"token": "t", "cmd": "pass", "domain": "Blocked.Example", "ms": 60000}), "t");
+        assert_eq!(answer["ok"], json!(true));
+        assert!(engine.decide("blocked.example").is_none(), "пропуск по команде канала управления");
+    }
+
+    #[test]
+    fn control_decide_reports_block_and_profile() {
+        let engine = engine_with(ruleset(vec![], vec![rule("blocked.example", RULE_BLOCK, 0)], &[]), "decide");
+        let answer = engine.control(&json!({"token": "t", "cmd": "decide", "domain": "WWW.Blocked.Example"}), "t");
+        assert_eq!(answer["ok"], json!(true));
+        assert_eq!(answer["blocked"], json!(true));
+        assert_eq!(answer["category"], json!(cfg::RULES_CATEGORY as u64));
+        assert_eq!(answer["profile"], json!("Custom"));
+        let open = engine.control(&json!({"token": "t", "cmd": "decide", "domain": "open.example"}), "t");
+        assert_eq!(open["ok"], json!(true));
+        assert_eq!(open["blocked"], json!(false));
+        let bad = engine.control(&json!({"token": "t", "cmd": "decide", "domain": "не домен"}), "t");
+        assert_eq!(bad["ok"], json!(false));
+    }
+
+    #[test]
+    fn port_eighty_serves_the_page_and_honors_the_allow_button() {
+        let engine = engine_with(ruleset(vec![], vec![rule("blocked.example", RULE_BLOCK, 0)], &[]), "page80");
+        let get = |path: &str, host: &str, method: &str| {
+            String::from_utf8(page_response(&engine, method, path, host, "", Some("document"), Some("navigate"), Some("text/html,*/*"))).unwrap()
+        };
+        let page = get("/", "BLOCKED.example", "GET");
+        assert!(page.starts_with("HTTP/1.1 403 Forbidden\r\n") && page.contains("Content-Security-Policy:"));
+        assert!(page.contains("Доступ ограничен — blocked.example · Sentor DNS"), "{page}");
+        let start = page.find("data-token=\"").unwrap() + "data-token=\"".len();
+        let token = page[start..start + 32].to_string();
+        assert!(crate::dnsblock::valid(&token, "blocked.example"), "ключ выдан этому домену");
+
+        // фон внутри чужой страницы — пустой 403 без страницы
+        let background = String::from_utf8(page_response(&engine, "GET", "/x.js", "blocked.example", "", Some("script"), Some("no-cors"), Some("*/*"))).unwrap();
+        assert!(background.starts_with("HTTP/1.1 403 Forbidden\r\n") && background.ends_with("\r\n\r\n") && !background.contains("Доступ ограничен"));
+
+        // разрешение: ключ со страницы → правило в активном профиле, применено сразу
+        let allow = String::from_utf8(page_response(&engine, "POST", "/__sentor_dns/allow", "blocked.example", &token, Some("empty"), Some("cors"), None)).unwrap();
+        assert!(allow.contains("{\"ok\":true}"), "{allow}");
+        assert!(engine.decide("blocked.example").is_none(), "правило применилось к живому набору");
+        assert!(crate::dnsblock::recent("blocked.example"));
+        let waiting = get("/", "blocked.example", "GET");
+        assert!(waiting.starts_with("HTTP/1.1 200 OK\r\n") && waiting.contains("больше не блокируется"), "{waiting}");
+        // погашенный ключ второй раз не срабатывает
+        let foreign = String::from_utf8(page_response(&engine, "POST", "/__sentor_dns/allow", "blocked.example", &token, None, None, None)).unwrap();
+        assert!(foreign.contains("\"error\""), "{foreign}");
+        // не домен — обычный 404
+        assert!(get("/", "127.0.0.1", "GET").starts_with("HTTP/1.1 404 Not Found\r\n"));
+    }
+
+    #[test]
+    fn port_eighty_pass_once_does_not_write_a_rule() {
+        let engine = engine_with(ruleset(vec![], vec![rule("once.example", RULE_BLOCK, 0)], &[]), "page-pass");
+        let page = String::from_utf8(page_response(&engine, "GET", "/", "once.example", "", Some("document"), None, None)).unwrap();
+        let start = page.find("data-token=\"").unwrap() + "data-token=\"".len();
+        let token = page[start..start + 32].to_string();
+        let pass = String::from_utf8(page_response(&engine, "POST", "/__sentor_dns/pass", "once.example", &token, Some("empty"), None, None)).unwrap();
+        assert!(pass.contains("{\"ok\":true}"), "{pass}");
+        assert!(engine.decide("once.example").is_none(), "пропуск действует");
+        let config = crate::dnsconfig::DnsConfig::load(&engine.tools);
+        assert!(config.profile().rule_for("once.example", 0).is_none(), "правило не сохранено");
+        let again = String::from_utf8(page_response(&engine, "POST", "/__sentor_dns/pass", "once.example", &token, None, None, None)).unwrap();
+        assert!(again.contains("\"error\""), "ключ одноразовый: {again}");
     }
 }

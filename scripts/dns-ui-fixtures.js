@@ -93,6 +93,36 @@
       db.active = db.profiles.length - 1;
       return state();
     },
+    DnsRenameProfile: (index, name) => {
+      calls.push({method:'DnsRenameProfile', args:[index, name]});
+      const profile = db.profiles[index];
+      if (!profile) throw new Error('Нет такого профиля');
+      const trimmed = String(name).trim();
+      if (!trimmed || db.profiles.some((p, i) => i !== index && p.name.toLowerCase() === trimmed.toLowerCase())) throw new Error('Профиль с таким названием уже есть');
+      profile.name = trimmed;
+      return state();
+    },
+    DnsDeleteProfile: index => {
+      calls.push({method:'DnsDeleteProfile', args:[index]});
+      if (!db.profiles[index]) throw new Error('Нет такого профиля');
+      if (db.profiles.length < 2) throw new Error('Нельзя удалить единственный профиль');
+      db.profiles.splice(index, 1);
+      // приложение возвращает state() с уже пересчитанным active
+      if (db.active > index) db.active--;
+      else if (db.active === index) db.active = Math.min(index, db.profiles.length - 1);
+      return state();
+    },
+    // Один сервер из списка: успешная медиана или причина ошибки, как в commands.rs
+    DnsCheckServer: async (server, protocol, address) => {
+      calls.push({method:'DnsCheckServer', args:[server, protocol, address]});
+      const provider = providers.find(p => p.id === server);
+      if (!provider) throw new Error('Нет такого провайдера');
+      if (server === 7 && !String(address || '').trim()) throw new Error('Укажи адрес сервера');
+      await sleep(300);
+      if (server === 2) return {id:server, name:provider.name, protocol, ok:0, failed:5, success:0, min:0, median:0, p95:0, max:0, error:'DoT dns.quad9.net: таймаут подключения'};
+      const median = Math.round((18 + server * 4.3) * 10) / 10;
+      return {id:server, name:provider.name, protocol, ok:10, failed:0, success:100, min:median - 5, median, p95:median + 11, max:median + 17, error:''};
+    },
     DnsSetServer: async (server, protocol, address) => {
       const hold = db.holdServer;
       db.holdServer = 0;
@@ -116,7 +146,13 @@
     },
     DnsRemoveRule: domain => { calls.push({method:'DnsRemoveRule', args:[domain]}); active().rules = active().rules.filter(r => r.domain !== domain); return state(); },
     DnsSetLogging: on => { calls.push({method:'DnsSetLogging', args:[on]}); db.logging = on; if (!on) journal.length = 0; return state(); },
-    DnsPruneRules: () => { calls.push({method:'DnsPruneRules'}); return state(); },
+    DnsPruneRules: () => {
+      calls.push({method:'DnsPruneRules'});
+      // как в бэкенде: временные правила с истёкшим until удаляются
+      const now = Date.now(), p = active();
+      p.rules = p.rules.filter(r => !r.until || r.until > now);
+      return state();
+    },
     DnsSetPower: on => { calls.push({method:'DnsSetPower', args:[on]}); db.power = on; db.running = on; return state(); },
     DnsCompare: async () => {
       calls.push({method:'DnsCompare'});

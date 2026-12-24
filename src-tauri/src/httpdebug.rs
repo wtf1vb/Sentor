@@ -110,7 +110,7 @@ fn target(method: &Method, uri: &Uri, headers: &HeaderMap) -> Result<Target, &'s
             .port_u16()
             .filter(|port| *port != 0)
             .ok_or("CONNECT требует корректный порт")?;
-        if authority.as_str().contains('@') || uri.path_and_query().is_some() {
+        if authority.as_str().contains('@') || authority.host().is_empty() || uri.path_and_query().is_some() {
             return Err("Некорректный адрес CONNECT");
         }
         return Ok(Target {

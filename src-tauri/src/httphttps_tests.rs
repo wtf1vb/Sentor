@@ -9,6 +9,32 @@ impl Drop for JournalCleanup {
 fn state() -> Value { serde_json::to_value(passive::state_info()).unwrap() }
 fn event(bridge: &mut Bridge, value: Value) { bridge.receive(serde_json::from_value(value).unwrap()); }
 
+#[test]
+fn event_line_limit_accepts_exact_max_and_discards_only_truncated() {
+    // ровно MAX_EVENT байт содержимого + '\n' — корректная строка
+    let mut exact = vec![b'a'; MAX_EVENT];
+    exact.push(b'\n');
+    assert!(!line_too_long(&exact));
+    assert!(!line_too_long(b"short\n"));
+    // обрезанная по лимиту строка без '\n' выбрасывается
+    assert!(line_too_long(&vec![b'a'; MAX_EVENT + 1]));
+}
+
+#[test]
+fn owner_map_evicts_the_oldest_instead_of_everyone() {
+    let mut bridge = Bridge::default();
+    // без peer/destination определение владельца не ходит в систему
+    for index in 0..(MAX_FLOWS + 2) {
+        event(&mut bridge, json!({"kind":"connection","connection":format!("c-{index}")}));
+    }
+    assert!(bridge.owners.len() <= MAX_FLOWS);
+    assert!(bridge.owners.contains_key(&format!("c-{}", MAX_FLOWS + 1)));
+    assert!(!bridge.owners.contains_key("c-0"));
+    event(&mut bridge, json!({"kind":"disconnected","connection":"c-1"}));
+    assert!(!bridge.owners.contains_key("c-1"));
+    assert!(!bridge.owners_order.iter().any(|key| key == "c-1"));
+}
+
 fn request(bridge: &mut Bridge, flow: &str) {
     event(bridge, json!({"kind":"request","flow":flow,"connection":"test-connection",
         "method":"POST","url":"https://example.com/api?full=query","version":"HTTP/2.0",

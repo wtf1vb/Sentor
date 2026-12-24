@@ -4,7 +4,7 @@
 // (roundtrip покрыт тестами), поэтому не удаляем, а глушим dead_code.
 #![allow(dead_code)]
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -18,22 +18,27 @@ pub const WRAP_KEY_LEN: usize = 32;
 const CHACHA20POLY1305_OVERHEAD: usize = 16;
 
 // Кэш AEAD по ключу (Go: aeadCache sync.Map) — не пересоздаём шифр на каждый пакет.
-static AEAD_CACHE: OnceLock<Mutex<HashMap<Vec<u8>, ChaCha20Poly1305>>> = OnceLock::new();
+static AEAD_CACHE: OnceLock<Mutex<HashMap<Vec<u8>, Arc<ChaCha20Poly1305>>>> = OnceLock::new();
 
 // with_aead — берёт (или создаёт и кэширует) шифр под ключ и передаёт его в f.
-// В Go getAEAD возвращает cipher.AEAD; здесь отдаём по ссылке, чтобы не клонировать.
+// В Go getAEAD возвращает cipher.AEAD; здесь Arc, чтобы отпустить замок кеша
+// ДО шифрования (раньше глобальный мьютекс сериализовал крипто всех сессий).
 fn with_aead<T>(key: &[u8], f: impl FnOnce(&ChaCha20Poly1305) -> Result<T, String>) -> Result<T, String> {
     if key.len() != WRAP_KEY_LEN {
         return Err(format!("obfs: key must be {} bytes", WRAP_KEY_LEN));
     }
     let cache = AEAD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if !cache.contains_key(key) {
-        let aead = ChaCha20Poly1305::new_from_slice(key).map_err(|e| format!("{}", e))?;
-        cache.insert(key.to_vec(), aead);
-    }
-    let aead = cache.get(key).expect("aead just inserted");
-    f(aead)
+    let aead = {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = cache.get(key) {
+            a.clone()
+        } else {
+            let a = Arc::new(ChaCha20Poly1305::new_from_slice(key).map_err(|e| format!("{}", e))?);
+            cache.insert(key.to_vec(), a.clone());
+            a
+        }
+    };
+    f(&aead)
 }
 
 // ObfsConfig — параметры обфускации (Go ObfsConfig).

@@ -224,7 +224,19 @@ pub fn get_random_profile() -> Profile {
             let list = profile_list();
             list[list.len() - 1].clone()
         }
-        _ => profile_list()[fastrand::usize(..3)].clone(),
+        _ => {
+            // весь chrome-пул, а не первые 3 из 10: разнообразие UA было урезано.
+            // Firefox из общего списка исключаем: режим chrome не должен
+            // представляться Firefox-ом (это готовый антибот-сигнал).
+            let list: Vec<&Profile> = profile_list()
+                .iter()
+                .filter(|p| p.user_agent.contains("Chrome/") && !p.user_agent.contains("Firefox"))
+                .collect();
+            if list.is_empty() {
+                return profile_list()[0].clone();
+            }
+            list[fastrand::usize(..list.len())].clone()
+        }
     }
 }
 

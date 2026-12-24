@@ -62,6 +62,16 @@ pub fn run_relay_process(listen: &str, backend: &str, stats_path: &str) {
     const RELAY_MAX_CONNS: usize = 128;
     let active = Arc::new(AtomicU64::new(0));
 
+    // RAII-гард: счётчик уменьшается и при панике handle_conn (раньше
+    // fetch_sub стоял после вызова и терялся на unwind — после 128 паник
+    // релей навсегда перестал бы принимать соединения).
+    struct ActiveGuard(Arc<AtomicU64>);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     for incoming in listener.incoming() {
         let Ok(client) = incoming else {
             // транзиентный сбой Accept не должен убивать релей целиком
@@ -75,13 +85,14 @@ pub fn run_relay_process(listen: &str, backend: &str, stats_path: &str) {
             continue;
         }
         active.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveGuard(active.clone());
         let total = total.clone();
         let backend_state = backend_state.clone();
         let tools_dir = tools_dir.clone();
-        let active2 = active.clone();
         std::thread::spawn(move || {
+            // гард живёт весь поток: при панике unwind тоже вызовет Drop
+            let _guard = guard;
             handle_conn(client, total, backend_state, tools_dir);
-            active2.fetch_sub(1, Ordering::Relaxed);
         });
     }
 }
@@ -160,12 +171,17 @@ fn backend_now(state: &Mutex<(String, Instant)>, tools_dir: &Path) -> String {
     // poison-safe: паника другого потока не должна каскадно убивать релей
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     if st.1.elapsed() > Duration::from_secs(30) {
-        if let Some(m) = find_tg_config(tools_dir) {
-            if let Some(p) = cfg_port_strict(Some(&m)) {
-                st.0 = p;
-            }
-        }
+        // Отметку обновляем ДО обхода каталогов и отпускаем лок: рекурсивный
+        // read_dir по APPDATA/LOCALAPPDATA под мьютексом подвешивал все новые
+        // соединения. Другие потоки увидят свежую отметку и не будут дублировать.
         st.1 = Instant::now();
+        drop(st);
+        let found = find_tg_config(tools_dir).and_then(|m| cfg_port_strict(Some(&m)));
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = found {
+            st.0 = p;
+        }
+        return st.0.clone();
     }
     st.0.clone()
 }

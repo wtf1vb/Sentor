@@ -7,14 +7,18 @@ mod checker;
 mod commands;
 mod conn;
 mod dns;
+mod dnsblock;
 mod dnsconfig;
 mod dnsengine;
 mod dnsupstream;
 mod cqstt_session;
 mod geo;
+mod happbody;
+mod happcapture;
 mod happcrypt;
 mod httpdebug;
 mod httphttps;
+mod incyimport;
 mod logging;
 mod models;
 mod paths;
@@ -33,7 +37,6 @@ mod trafsys;
 mod tools;
 mod vpnconfig;
 mod vpnlinks;
-mod vk_account;
 mod warp;
 mod wdtt;
 mod wdtt_session;
@@ -84,7 +87,7 @@ fn main() {
 
     let is_checker = checker_mode;
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
             // второй запуск при живом экземпляре = показать окно; --checker во
             // втором экземпляре должен открывать окно проверки в первом
@@ -108,12 +111,6 @@ fn main() {
                 // и счётные релеи продолжают работать. Окно проверки закрывается
                 // молча — но синхронно глушим winws от прерванного теста и
                 // возвращаем прежний профиль; «Выход» в трее ставит TRAY_EXIT.
-                // Окно входа VK — временное дочернее окно: его нужно реально
-                // закрывать после успешного входа, иначе close() только прячет
-                // его из-за общего правила главного окна.
-                if window.label() == "pwdtt-vk-login" {
-                    return;
-                }
                 if CHECKER_MODE.load(Ordering::Relaxed) || window.label() == "checker" {
                     let state = window.app_handle().state::<std::sync::Arc<state::AppState>>();
                     let tools = state.tools();
@@ -141,15 +138,12 @@ fn main() {
             // если процесс упал с включённым системным прокси — вернуть настройки
             let state = app.state::<std::sync::Arc<state::AppState>>();
             let tools = state.tools();
-            if !is_checker {
-                vk_account::cleanup_stale_login_profile(&tools);
-            }
             conn::load_vpn_ports(&tools);
             if !is_checker { httphttps::restore_pac(); }
             sysproxy::cleanup_stale_system_proxy(&tools);
             // блокировка рекламы «всегда»: тумблер ON → поднять/подхватить
             // DNS-блокировщик; OFF → убрать хвосты (наши DNS на адаптерах)
-            adsdns::ensure_on_startup(&tools);
+            std::thread::spawn({ let tools = tools.clone(); move || adsdns::ensure_on_startup(&tools) });
             // хвост прошлого падения: конфиг с приватным ключом WARP живёт
             // только внутри сессии подключения — при крахе процесса убираем
             // его, чтобы ключ не оставался на диске (.json — старый sing-box
@@ -193,9 +187,14 @@ fn main() {
             // TgWsProxy переживает закрытие приложения — если он работает,
             // сразу поднимаем счётный релей, чтобы порт и счётчик не отваливались
             if sysinfo::process_running(paths::TG_EXE_NAME) {
-                if let Err(e) = tools::ensure_relay(&state) {
-                    logging::log_add("tgproxy", &format!("счётный релей не запустился: {}", e));
-                }
+                // не на главном потоке: копирование exe релея (десятки МБ) и
+                // ожидание stats/порта до 6 с задерживали появление окна
+                let state = state.inner().clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = tools::ensure_relay(&state) {
+                        logging::log_add("tgproxy", &format!("счётный релей не запустился: {}", e));
+                    }
+                });
             }
             // диагностический зонд: через 3 с отчёт о шиме/IPC в diag.log
             let probe_js = r#"
@@ -280,9 +279,7 @@ fn main() {
             commands::pwdtt_send_captcha,
             commands::pwdtt_status,
             commands::pwdtt_log,
-            commands::pwdtt_vk_account_status,
-            commands::pwdtt_vk_account_login,
-            commands::pwdtt_vk_account_logout,
+            commands::pwdtt_teams_reset,
             // cqstt
             commands::cqstt_servers,
             commands::cqstt_save_server,
@@ -302,6 +299,17 @@ fn main() {
             commands::vpn_remove_subscription,
             commands::vpn_add_link,
             commands::vpn_add_subscription,
+            commands::vpn_import_subscription_text,
+            happcapture::vpn_happ_capture,
+            happcapture::vpn_happ_capture_cancel,
+            // сессия перехвата: перехват идёт в фоне и копит несколько подписок
+            happcapture::happ_capture_start,
+            happcapture::happ_capture_stop,
+            happcapture::happ_capture_state,
+            happcapture::happ_capture_import,
+            // импорт подписок из локальной SQLite-базы Incy (incy.db)
+            incyimport::incy_import_scan,
+            incyimport::incy_import,
             commands::vpn_add_warp_config,
             commands::vpn_connect,
             commands::vpn_check_skip,
@@ -350,7 +358,12 @@ fn main() {
             commands::dns_clear_journal,
             commands::dns_select_profile,
             commands::dns_create_profile,
+            commands::dns_rename_profile,
+            commands::dns_delete_profile,
             commands::dns_set_server,
+            commands::dns_custom_add,
+            commands::dns_custom_update,
+            commands::dns_custom_remove,
             commands::dns_set_filter,
             commands::dns_set_rule,
             commands::dns_remove_rule,
@@ -358,63 +371,115 @@ fn main() {
             commands::dns_prune_rules,
             commands::dns_set_power,
             commands::dns_compare,
+            commands::dns_check_server,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    // Последний шанс вернуть системный прокси, если выход пошёл мимо
+    // graceful_exit (закрытие окна/завершение сеанса): перехват Happ должен
+    // погасить прокси, иначе браузер останется с мёртвым 127.0.0.1:<port>.
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let tools = handle.state::<std::sync::Arc<state::AppState>>().tools().to_path_buf();
+            happcapture::shutdown(&tools);
+        }
+    });
 }
 
 // beforeClose (реальный выход через «Выход» в трее): гасим VPN с системным
 // прокси, глушим тестовые ядра пинговки, сохраняем счётчик трафика, и если
 // работает релей TG-прокси — спрашиваем, выключать ли прокси при выходе.
+// Уборка при выходе не должна вешать приложение. Раньше все остановки шли
+// подряд на главном потоке: любой зависший шаг (ядро не отвечает, маршруты,
+// блокировка) означал «Sentor не отвечает» навсегда. Теперь уборка идёт
+// в отдельном потоке, а главный ждёт её не дольше EXIT_WAIT и завершает процесс;
+// шаги пишутся в exit.log, чтобы при зависании было видно, где именно.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+fn exit_step(tools: &std::path::Path, name: &str) {
+    use std::io::Write;
+    let line = format!("{} {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), name);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(tools.join("exit.log")) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 fn graceful_exit(app: &tauri::AppHandle) {
     // Обратная связь ДО уборки: kill_core/wdtt/cqstt shutdown занимают до ~15 с,
     // и без этого «Выход» выглядел мёртвой кнопкой.
     if let Some(tray) = app.tray_by_id("sentor-tray") {
         let _ = tray.set_tooltip(Some("Sentor — выключаю туннели…"));
     }
-    let state = app.state::<std::sync::Arc<state::AppState>>();
-    let tools = state.tools();
-    httpdebug::passive::stop();
-    httphttps::shutdown();
-    // VPN не должен переживать закрытие приложения: иначе после смерти ядра
-    // весь трафик системы пойдёт в мёртвый локальный порт — «интернет отвалится»
-    state.conn.stop(app);
-            // pwdttShutdown: гасим WDTT-ядро и снимаем sentor-wdtt интерфейс/маршруты —
-            // раньше вызов терялся, и после выхода оставались TUN-адаптер и auto_route
-            // «в никуда» (интернет отваливался до следующего запуска)
-            wdtt_session::shutdown();
-            // CSQTT: гасим сессию и чистим маршруты/NRPT (TUN общий с VPN)
-            cqstt_session::shutdown();
-    // временные ядра «Теста задержки» тоже не должны переживать выход
-    ping::vpn_ping_kill_all();
-    // Завершить свою ETW-сессию: фиксированное имя понадобится следующему запуску.
-    trafsys::stop();
-    let _ = traffic_monitor::persist();
-    // Сохраняем базу счётчика релея: следующий запуск продолжит с корректного места.
-    {
-        let mut st = state.traffic.lock().unwrap_or_else(|e| e.into_inner());
-        if st.loaded {
-            store::save_traffic_totals(
-                &tools,
-                *st.totals.get("telegram").unwrap_or(&0),
-                st.relay_pid,
-                st.relay_prev,
-            );
-            st.last_save = Some(std::time::Instant::now());
+    let tools = app.state::<std::sync::Arc<state::AppState>>().tools().to_path_buf();
+    exit_step(&tools, "exit: start");
+    // Диалог про TG-прокси интерактивный — показываем его до фоновой уборки
+    let mut kill_tg = false;
+    if tools::relay_running(&tools) {
+        let answer = rfd::MessageDialog::new()
+            .set_title("Sentor — выход")
+            .set_description("TG-прокси сейчас работает через релей.\nВыключить его при выходе?")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        kill_tg = answer == rfd::MessageDialogResult::Yes;
+    }
+    let handle = app.clone();
+    let worker = std::thread::spawn(move || {
+        let state = handle.state::<std::sync::Arc<state::AppState>>();
+        let tools = state.tools();
+        // Перехват Happ держит системный прокси: без остановки при выходе
+        // в реестре остался бы мёртвый 127.0.0.1:<port> и браузер показывал бы
+        // ошибку прокси-сервера до следующего запуска Sentor.
+        exit_step(&tools, "happ capture stop");
+        happcapture::shutdown(&tools);
+        exit_step(&tools, "passive stop");
+        httpdebug::passive::stop();
+        exit_step(&tools, "https shutdown");
+        httphttps::shutdown();
+        // VPN не должен переживать закрытие приложения: иначе после смерти ядра
+        // весь трафик системы пойдёт в мёртвый локальный порт
+        exit_step(&tools, "conn stop");
+        state.conn.stop(&handle);
+        // pwdttShutdown / CSQTT: гасим ядра и снимаем TUN-адаптеры/маршруты
+        exit_step(&tools, "wdtt shutdown");
+        wdtt_session::shutdown();
+        exit_step(&tools, "cqstt shutdown");
+        cqstt_session::shutdown();
+        // временные ядра «Теста задержки» тоже не должны переживать выход
+        exit_step(&tools, "ping kill");
+        ping::vpn_ping_kill_all();
+        // Завершить свою ETW-сессию: фиксированное имя понадобится следующему запуску.
+        exit_step(&tools, "trafsys stop");
+        trafsys::stop();
+        exit_step(&tools, "traffic persist");
+        let _ = traffic_monitor::persist();
+        // Сохраняем базу счётчика релея: следующий запуск продолжит с корректного места.
+        {
+            let mut st = state.traffic.lock().unwrap_or_else(|e| e.into_inner());
+            if st.loaded {
+                store::save_traffic_totals(
+                    &tools,
+                    *st.totals.get("telegram").unwrap_or(&0),
+                    st.relay_pid,
+                    st.relay_prev,
+                );
+                st.last_save = Some(std::time::Instant::now());
+            }
         }
+        if kill_tg {
+            exit_step(&tools, "tg proxy kill");
+            let _ = tools::run_hidden("taskkill", &["/F", "/IM", paths::TG_EXE_NAME]);
+            tools::kill_relay(&tools);
+        }
+        exit_step(&tools, "done");
+    });
+    // Ждём уборку не дольше EXIT_WAIT: зависший шаг не должен держать пользователя
+    let deadline = std::time::Instant::now() + EXIT_WAIT;
+    while !worker.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if !tools::relay_running(&tools) {
-        app.exit(0);
-        return;
-    }
-    let answer = rfd::MessageDialog::new()
-        .set_title("Sentor — выход")
-        .set_description("TG-прокси сейчас работает через релей.\nВыключить его при выходе?")
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show();
-    if answer == rfd::MessageDialogResult::Yes {
-        let _ = tools::run_hidden("taskkill", &["/F", "/IM", paths::TG_EXE_NAME]);
-        tools::kill_relay(&tools);
+    if !worker.is_finished() {
+        exit_step(&tools, "exit: deadline, завершаю принудительно");
     }
     app.exit(0);
 }

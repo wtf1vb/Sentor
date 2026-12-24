@@ -3,7 +3,7 @@
 // DNS или трафик. HTTP-наблюдатель получает оба направления отдельно.
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -18,6 +18,13 @@ const HOST_MAX: usize = 8192;
 const STREAM_TTL: Duration = Duration::from_secs(15);
 const HOST_TTL: u64 = 120;
 static RUNNING: AtomicBool = AtomicBool::new(false);
+// Поколение закрывает гонку start/stop: остановка увеличивает номер, и старый
+// супервизор (вместе с воркерами захвата) не может «оживиться» после нового старта.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn alive(generation: u64) -> bool {
+    RUNNING.load(Ordering::Relaxed) && GENERATION.load(Ordering::Relaxed) == generation
+}
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 pub(super) struct Endpoint {
@@ -319,7 +326,7 @@ impl Drop for Capture {
     }
 }
 
-fn capture(local: Ipv4Addr) {
+fn capture(local: Ipv4Addr, generation: u64) {
     struct Status {
         local: Ipv4Addr,
         error: Option<String>,
@@ -396,7 +403,7 @@ fn capture(local: Ipv4Addr) {
         let mut http = crate::httpdebug::passive::Observer::new();
         let mut cleanup = Instant::now();
         let mut adapter_check = Instant::now();
-        while RUNNING.load(Ordering::Relaxed) {
+        while alive(generation) {
             let length = recv(socket.0, packet.as_mut_ptr(), packet.len() as i32, 0);
             if length > 0 {
                 http.observe(&packet[..length as usize], local);
@@ -439,29 +446,32 @@ pub(super) fn start() {
     if RUNNING.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(|| {
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    std::thread::spawn(move || {
         unsafe {
             let mut data: WSADATA = std::mem::zeroed();
             if WSAStartup(0x0202, &mut data) != 0 {
                 crate::httpdebug::passive::capture_unavailable(
                     "Не удалось запустить Winsock для системного HTTP-захвата".into(),
                 );
-                RUNNING.store(false, Ordering::Relaxed);
+                if generation == GENERATION.load(Ordering::Relaxed) {
+                    RUNNING.store(false, Ordering::Relaxed);
+                }
                 return;
             }
         }
         let mut workers: HashMap<Ipv4Addr, std::thread::JoinHandle<()>> = HashMap::new();
-        while RUNNING.load(Ordering::Relaxed) {
+        while alive(generation) {
             workers.retain(|_, worker| !worker.is_finished());
             let available = addresses();
             crate::httpdebug::passive::capture_addresses_changed(&available);
             for address in available {
                 workers
                     .entry(address)
-                    .or_insert_with(|| std::thread::spawn(move || capture(address)));
+                    .or_insert_with(|| std::thread::spawn(move || capture(address, generation)));
             }
             for _ in 0..10 {
-                if !RUNNING.load(Ordering::Relaxed) {
+                if !alive(generation) {
                     break;
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -478,6 +488,8 @@ pub(super) fn start() {
 
 pub(super) fn stop() {
     RUNNING.store(false, Ordering::Relaxed);
+    // Новое поколение: старый супервизор и его воркеры завершатся сами.
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 #[cfg(test)]

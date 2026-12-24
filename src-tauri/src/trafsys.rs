@@ -13,6 +13,7 @@
 // sing-box остаётся «украшением»: фронт сшивает наши связи с его соединениями
 // по IP и вешает хост/кнопки блокировки только на туннельные.
 // Потоки-«связи» живут в памяти, история дня — в traffic_system.json (14 дней).
+use chrono::TimeZone;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::Provider;
 use ferrisetw::native::EvntraceNativeError;
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, LocalFree, INVALID_HANDLE_VALUE};
@@ -31,14 +32,16 @@ use windows_sys::Win32::NetworkManagement::Dns::{
     DNS_TYPE_AAAA, DNS_TYPE_CNAME,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetExtendedTcpTable, GetIfTable2, MIB_IF_TABLE2, MIB_TCP6TABLE_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    FreeMibTable, GetExtendedTcpTable, GetIfTable2, MIB_IF_TABLE2, MIB_TCP6ROW_OWNER_PID,
+    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -69,6 +72,9 @@ const SAVE_EVERY: Duration = Duration::from_secs(60);
 const DAY_KEEP: usize = 14;
 
 static ALIVE: AtomicBool = AtomicBool::new(false);
+// Поколение запуска ETW: stop() увеличивает его, чтобы запоздавший запуск
+// не оставил сессию «живой» после остановки.
+static ETW_GEN: AtomicU64 = AtomicU64::new(0);
 static SEEN_EV: AtomicBool = AtomicBool::new(false);
 static TRACE: Mutex<Option<UserTrace>> = Mutex::new(None);
 static ETW_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -82,6 +88,24 @@ struct FlowKey {
     lport: u16,
 }
 
+// Очередь из ETW-колбэка в агрегатор: колбэк не должен ждать лок агрегатора
+// (под ним опрос TCP-таблиц и адаптеров), поэтому он только кладёт событие,
+// а карту потоков обновляет agg_tick.
+struct NetEvent {
+    key: FlowKey,
+    send: bool,
+    size: u32,
+    t: u64,
+}
+
+const NET_QUEUE_MAX: usize = 65536; // страховка от роста очереди
+
+fn net_queue() -> &'static Mutex<Vec<NetEvent>> {
+    static Q: OnceLock<Mutex<Vec<NetEvent>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[derive(Clone)]
 struct ProxyOwner {
     process: (u32, String, String),
     client_port: u16,
@@ -112,6 +136,7 @@ pub(crate) fn proxy_owner(pid: u32, lport: u16, remote: SocketAddr, process: (u3
     }
 }
 
+#[derive(Clone)]
 struct Flow {
     inb: u64,
     outb: u64,
@@ -125,6 +150,23 @@ struct Flow {
     domain_exact: bool, // SNI/HTTP Host относится именно к этой связи, приоритетнее DNS по IP
 }
 
+// Лёгкий снимок связи для sys_info: всё, что нужно DTO, разрешено под локом
+// агрегатора, без копирования целых карт процессов/состояний/DNS.
+struct FlowView {
+    key: FlowKey,
+    din: u64,
+    dout: u64,
+    tin: u64,
+    tout: u64,
+    first: u64,
+    name: String,
+    path: String,
+    state: String,
+    domain: Option<String>,
+    domain_exact: bool,
+}
+
+#[derive(Clone)]
 struct Pinfo {
     name: String,
     path: String,
@@ -136,7 +178,8 @@ struct Samp {
     t: u64,
     up: u64,
     down: u64,
-} // дельта за секунду по приложению
+    ms: u64, // длительность тика, за которую накоплены байты
+} // сырые байты за тик по приложению
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct DayUsage {
@@ -144,6 +187,7 @@ struct DayUsage {
     domains: HashMap<String, (u64, u64)>,
 }
 
+#[derive(Clone)]
 struct AdapInfo {
     name: String,
     if_type: u32,
@@ -159,13 +203,11 @@ struct Agg {
     flows: HashMap<FlowKey, Flow>,
     dns: HashMap<IpAddr, (String, u64)>, // IP → (домен, до когда жива запись)
     pids: HashMap<u32, Pinfo>,
-    sess: HashMap<u32, (u64, u64)>, // pid → (приём, отдача) за сессию
     // физический аплинк (Wi-Fi/Ethernet) — приборка без задвоения через TUN
     phys_down: u64, // байт/с, последний тик
     phys_up: u64,
     sess_down: u64, // байт за сессию (физика)
     sess_up: u64,
-    hist: VecDeque<(u64, u64, u64)>, // (t, down, up) физика, 1с, до MAX_SECS
     samples: HashMap<String, VecDeque<Samp>>, // имя → скорость по секундам (график)
     adapters: Vec<AdapInfo>,
     adapters_prev: HashMap<u32, (u64, u64)>, // ifIndex → (InOctets, OutOctets)
@@ -175,6 +217,8 @@ struct Agg {
     usage_doms: HashMap<String, (u64, u64)>,
     days: HashMap<String, DayUsage>, // прошлые дни
     last_save: Instant,
+    tick_at: Instant, // когда агрегатор считал прошлый тик (для честных байт/с)
+    tick_ms: u64,     // длительность прошлого тика: сырые байты → байт/с в DTO
     file: PathBuf,
 }
 
@@ -185,20 +229,40 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-// дни с эпохи → «YYYY-MM-DD» (как в traffic.rs, без внешних крейтов)
+// байты за тик → байт/с по фактически прошедшему времени тика
+fn per_sec(bytes: u64, elapsed_ms: u64) -> u64 {
+    bytes.saturating_mul(1000) / elapsed_ms.max(1)
+}
+
+// В TUN-режиме поток транспортного движка (sing-box и т.п.) дублирует трафик,
+// который ETW уже учёл на стороне приложения: переатрибуции через
+// proxy_owners в TUN нет. Такой поток в расход по приложениям/доменам не берём.
+fn engine_side(tun_active: bool, is_owner: bool, name: &str) -> bool {
+    tun_active && !is_owner && crate::traffic_monitor::transport_app(name)
+}
+
+// Правдоподобный максимум дельты счётчика адаптера за тик: скорость канала ×
+// время тика с двойным запасом на округления драйвера. Неизвестная скорость (0)
+// даёт очень щедрый потолок, чтобы не обнулять реальный трафик.
+fn jump_cap(bits_per_sec: u64, tick_ms: u64) -> u64 {
+    if bits_per_sec == 0 {
+        return 1 << 40;
+    }
+    (bits_per_sec / 8)
+        .saturating_mul(tick_ms.max(1))
+        .saturating_div(1000)
+        .saturating_mul(2)
+        .max(1 << 20)
+}
+
+// Сутки в ЛОКАЛЬНОМ часовом поясе (как в traffic.rs и traffic_monitor.rs):
+// пользователь видит местное время, перекат дня происходит в местную полночь.
 fn date_str(secs: u64) -> String {
-    let days = (secs / 86400) as i64;
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{:04}-{:02}-{:02}", y, m, d)
+    chrono::Local
+        .timestamp_opt(secs as i64, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
 }
 
 fn ws16(s: &[u16]) -> String {
@@ -215,12 +279,10 @@ fn agg_cell() -> &'static Mutex<Agg> {
             flows: HashMap::new(),
             dns: HashMap::new(),
             pids: HashMap::new(),
-            sess: HashMap::new(),
             phys_down: 0,
             phys_up: 0,
             sess_down: 0,
             sess_up: 0,
-            hist: VecDeque::new(),
             samples: HashMap::new(),
             adapters: Vec::new(),
             adapters_prev: HashMap::new(),
@@ -230,6 +292,8 @@ fn agg_cell() -> &'static Mutex<Agg> {
             usage_doms: HashMap::new(),
             days: HashMap::new(),
             last_save: Instant::now(),
+            tick_at: Instant::now(),
+            tick_ms: 1000,
             file,
         };
         g.load();
@@ -244,6 +308,12 @@ type DnsNames = HashMap<IpAddr, (String, u64)>;
 fn pending_dns() -> &'static Mutex<DnsNames> {
     static PENDING: OnceLock<Mutex<DnsNames>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Готовый снимок кэша Windows, обновляемый отдельным потоком.
+fn dns_cache_slot() -> &'static Mutex<DnsNames> {
+    static SLOT: OnceLock<Mutex<DnsNames>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn dns_name(name: &str) -> Option<String> {
@@ -282,7 +352,13 @@ fn dns_cache() -> DnsNames {
     let mut names = HashMap::new();
     unsafe {
         let library: Vec<u16> = "dnsapi.dll\0".encode_utf16().collect();
-        let module = LoadLibraryW(library.as_ptr());
+        // Только системный каталог: LoadLibraryW искал бы dnsapi.dll рядом с
+        // приложением и позволял подменить её своей.
+        let module = LoadLibraryExW(
+            library.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if module.is_null() {
             return names;
         }
@@ -352,6 +428,19 @@ fn dns_cache() -> DnsNames {
     names
 }
 
+// Стороны соединения из ETW. Для TCP и send, и recv кладут локальную сторону
+// в saddr/sport, удалённую в daddr/dport. UDP recv разворачивает их по
+// направлению пакета. Вынесено отдельно, чтобы правило закрепить тестом:
+// при общем развороте recv входящий TCP приписывался к локальному IP вместо
+// сервера и DNS к нему никогда не подходил.
+fn endpoints(saddr: IpAddr, sport: u16, daddr: IpAddr, dport: u16, tcp: bool, send: bool) -> (IpAddr, u16, u16) {
+    if tcp || send {
+        (dns_ip(daddr), dport, sport)
+    } else {
+        (dns_ip(saddr), sport, dport)
+    }
+}
+
 fn net_cb(record: &EventRecord, loc: &SchemaLocator) {
     // Карта событий сверена с манифестом этой машины через TDH (wevtutil gp):
     //   10/11 — TCPv4 send/recv, 26/27 — TCPv6, 42/43 — UDPv4, 58/59 — UDPv6.
@@ -386,16 +475,7 @@ fn net_cb(record: &EventRecord, loc: &SchemaLocator) {
     }
     let (sport, dport) = (u16::from_be(sport), u16::from_be(dport));
     let send = eid % 2 == 0; // 10/26/42/58 — отправка (чётные), приём — нечётные
-    // TCP send И recv передают локальную сторону в saddr/sport, удалённую
-    // в daddr/dport. Только UDP recv разворачивает их по направлению пакета.
-    // При общем развороте recv входящий TCP ошибочно попадал в строку с
-    // локальным IP вместо сервера, поэтому DNS к нему никогда не подходил.
-    let (rip, rport, lport) = if tcp || send {
-        (daddr, dport, sport)
-    } else {
-        (saddr, sport, dport)
-    };
-    let rip = dns_ip(rip);
+    let (rip, rport, lport) = endpoints(saddr, sport, daddr, dport, tcp, send);
     if rip.is_loopback() || rip.is_unspecified() {
         return;
     }
@@ -406,34 +486,43 @@ fn net_cb(record: &EventRecord, loc: &SchemaLocator) {
             &format!("ETW первый пакет: pid {} {}:{} → {}:{} {} байт", pid, saddr, sport, daddr, dport, size),
         );
     }
-    let t = now();
-    let Ok(mut g) = agg_cell().try_lock() else {
-        return; // агрегатор держит лок миллисекунды — пакет пропускаем не страшно
-    };
-    if g.flows.len() >= FLOW_MAX && !g.flows.contains_key(&FlowKey { pid, tcp, rip, rport, lport }) {
-        return;
+    // Только короткая критическая секция очереди: лок агрегатора не трогаем.
+    let event = NetEvent { key: FlowKey { pid, tcp, rip, rport, lport }, send, size, t: now() };
+    let mut queue = net_queue().lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() < NET_QUEUE_MAX {
+        queue.push(event);
     }
-    let f = g
-        .flows
-        .entry(FlowKey { pid, tcp, rip, rport, lport })
-        .or_insert(Flow {
+}
+
+// Перенос событий ETW в карту потоков под локом агрегатора (раз в тик).
+fn drain_net(g: &mut Agg) {
+    let events = {
+        let mut queue = net_queue().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
+    };
+    for ev in events {
+        if g.flows.len() >= FLOW_MAX && !g.flows.contains_key(&ev.key) {
+            continue;
+        }
+        let f = g.flows.entry(ev.key).or_insert(Flow {
             inb: 0,
             outb: 0,
             pin: 0,
             pout: 0,
             din: 0,
             dout: 0,
-            first: t,
-            last: t,
+            first: ev.t,
+            last: ev.t,
             domain: None,
             domain_exact: false,
         });
-    if send {
-        f.outb += size as u64;
-    } else {
-        f.inb += size as u64;
+        if ev.send {
+            f.outb += ev.size as u64;
+        } else {
+            f.inb += ev.size as u64;
+        }
+        f.last = ev.t;
     }
-    f.last = t;
 }
 
 fn dns_cb(record: &EventRecord, loc: &SchemaLocator) {
@@ -487,11 +576,15 @@ fn dns_cb(record: &EventRecord, loc: &SchemaLocator) {
     }
 }
 
-fn start_etw() {
+fn start_etw(generation: u64) {
     // Сессия переживает аварийный выход приложения. При AlreadyExist закрываем
     // только свою сессию через ControlTraceW и повторяем запуск. Обычный
     // `logman stop` без -ets её не останавливал, и вторая попытка тоже падала.
     for attempt in 0..2u8 {
+        // stop() мог пройти, пока мы поднимали сессию.
+        if generation != ETW_GEN.load(Ordering::Relaxed) {
+            return;
+        }
         let net = Provider::by_guid(NET_GUID).add_callback(net_cb).build();
         let dns = Provider::by_guid(DNS_GUID).add_callback(dns_cb).build();
         let props = TraceProperties {
@@ -513,9 +606,20 @@ fn start_etw() {
             .start_and_process();
         match res {
             Ok(trace) => {
-                *TRACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(trace);
+                // Проверка поколения и публикация трассы/ALIVE атомарны
+                // относительно stop(): он сначала увеличивает поколение, а
+                // затем забирает TRACE под тем же мьютексом. Иначе трасса могла
+                // остаться живой после остановки, а ALIVE выставлен уже после неё.
+                let mut slot = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+                if generation != ETW_GEN.load(Ordering::Relaxed) {
+                    drop(slot);
+                    let _ = trace.stop();
+                    return;
+                }
+                *slot = Some(trace);
                 *ETW_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 ALIVE.store(true, Ordering::Relaxed);
+                drop(slot);
                 crate::logging::log_add("trafsys", "ETW-сессия поднята (Kernel-Network + DNS-Client)");
                 return;
             }
@@ -545,9 +649,17 @@ fn start_etw() {
 }
 
 pub fn stop() {
-    ALIVE.store(false, Ordering::Relaxed);
+    // Сначала новое поколение: запоздавший start_etw увидит несовпадение и не
+    // опубликует трассу. ALIVE сбрасываем под тем же мьютексом, что и TRACE,
+    // чтобы он не стал снова true после остановки.
+    ETW_GEN.fetch_add(1, Ordering::Relaxed);
     domains::stop();
-    let trace = TRACE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let trace = {
+        let mut slot = TRACE.lock().unwrap_or_else(|e| e.into_inner());
+        let trace = slot.take();
+        ALIVE.store(false, Ordering::Relaxed);
+        trace
+    };
     if let Some(trace) = trace {
         if let Err(err) = trace.stop() {
             crate::logging::log_add("trafsys", &format!("Ошибка остановки ETW-сессии: {:?}", err));
@@ -672,8 +784,8 @@ pub fn local_tcp_owner(local: SocketAddr, remote: SocketAddr) -> Option<(u32, St
     None
 }
 
-fn name_of(g: &Agg, pid: u32) -> String {
-    match g.pids.get(&pid) {
+fn name_of(pids: &HashMap<u32, Pinfo>, pid: u32) -> String {
+    match pids.get(&pid) {
         Some(p) => p.name.clone(),
         None => format!("pid {}", pid),
     }
@@ -683,6 +795,9 @@ fn name_of(g: &Agg, pid: u32) -> String {
 
 fn tcp_table() -> HashMap<FlowKey, u32> {
     let mut out = HashMap::new();
+    // Таблица приходит «сырыми байтами», но строки внутри выровнены по DWORD.
+    // Буфер держим как Vec<u32> (как в local_tcp_owner): приведение байтового
+    // Vec<u8> к *const MIB_*_TABLE нарушало бы выравнивание (UB).
     unsafe {
         // IPv4
         let mut sz: u32 = 0;
@@ -695,9 +810,9 @@ fn tcp_table() -> HashMap<FlowKey, u32> {
             0,
         );
         if sz > 0 {
-            let mut buf = vec![0u8; sz as usize];
+            let mut buf = vec![0u32; (sz as usize).div_ceil(4)];
             let rc = GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut _,
+                buf.as_mut_ptr().cast(),
                 &mut sz,
                 0,
                 AF_INET as u32,
@@ -705,20 +820,23 @@ fn tcp_table() -> HashMap<FlowKey, u32> {
                 0,
             );
             if rc == 0 {
-                let tbl = buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+                let tbl = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
                 let n = (*tbl).dwNumEntries as usize;
-                // table объявлен как [T; 1] — идём указателем, иначе паника
-                let base = (*tbl).table.as_ptr();
-                for i in 0..n {
-                    let r = &*base.add(i);
-                    let key = FlowKey {
-                        pid: r.dwOwningPid,
-                        tcp: true,
-                        rip: IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(r.dwRemoteAddr))),
-                        rport: u16::from_be((r.dwRemotePort & 0xFFFF) as u16),
-                        lport: u16::from_be((r.dwLocalPort & 0xFFFF) as u16),
-                    };
-                    out.insert(key, r.dwState);
+                // table объявлен как [T; 1] — идём указателем, но сначала
+                // проверяем, что все строки помещаются в буфер.
+                if n <= (buf.len() * 4 - 4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>() {
+                    let base = (*tbl).table.as_ptr();
+                    for i in 0..n {
+                        let r = &*base.add(i);
+                        let key = FlowKey {
+                            pid: r.dwOwningPid,
+                            tcp: true,
+                            rip: IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(r.dwRemoteAddr))),
+                            rport: u16::from_be((r.dwRemotePort & 0xFFFF) as u16),
+                            lport: u16::from_be((r.dwLocalPort & 0xFFFF) as u16),
+                        };
+                        out.insert(key, r.dwState);
+                    }
                 }
             }
         }
@@ -733,9 +851,9 @@ fn tcp_table() -> HashMap<FlowKey, u32> {
             0,
         );
         if sz6 > 0 {
-            let mut buf = vec![0u8; sz6 as usize];
+            let mut buf = vec![0u32; (sz6 as usize).div_ceil(4)];
             let rc = GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut _,
+                buf.as_mut_ptr().cast(),
                 &mut sz6,
                 0,
                 AF_INET6 as u32,
@@ -743,19 +861,21 @@ fn tcp_table() -> HashMap<FlowKey, u32> {
                 0,
             );
             if rc == 0 {
-                let tbl = buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
+                let tbl = buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
                 let n = (*tbl).dwNumEntries as usize;
-                let base = (*tbl).table.as_ptr();
-                for i in 0..n {
-                    let r = &*base.add(i);
-                    let key = FlowKey {
-                        pid: r.dwOwningPid,
-                        tcp: true,
-                        rip: IpAddr::V6(std::net::Ipv6Addr::from(r.ucRemoteAddr)),
-                        rport: u16::from_be((r.dwRemotePort & 0xFFFF) as u16),
-                        lport: u16::from_be((r.dwLocalPort & 0xFFFF) as u16),
-                    };
-                    out.insert(key, r.dwState);
+                if n <= (buf.len() * 4 - 4) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>() {
+                    let base = (*tbl).table.as_ptr();
+                    for i in 0..n {
+                        let r = &*base.add(i);
+                        let key = FlowKey {
+                            pid: r.dwOwningPid,
+                            tcp: true,
+                            rip: IpAddr::V6(std::net::Ipv6Addr::from(r.ucRemoteAddr)),
+                            rport: u16::from_be((r.dwRemotePort & 0xFFFF) as u16),
+                            lport: u16::from_be((r.dwLocalPort & 0xFFFF) as u16),
+                        };
+                        out.insert(key, r.dwState);
+                    }
                 }
             }
         }
@@ -785,19 +905,25 @@ fn state_str(code: Option<&u32>) -> String {
 
 // ================= адаптеры (приборка по физике) =================
 
-fn adap_tick(g: &mut Agg) {
+fn adap_tick(g: &mut Agg, tick_ms: u64) {
     let mut adapters: Vec<AdapInfo> = Vec::new();
     let mut phys_down = 0u64;
     let mut phys_up = 0u64;
     unsafe {
         let mut tbl: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         if GetIfTable2(&mut tbl) != 0 || tbl.is_null() {
+            // Таблица недоступна: последние phys_* оставляем как есть, но
+            // prev-снимок сбрасываем. Иначе следующая успешная дельта включит
+            // весь трафик за время ошибки и завысит счётчики.
+            g.adapters_prev.clear();
             g.adapters = adapters;
             return;
         }
         let n = (*tbl).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*tbl).Table.as_ptr(), n);
+        let mut current: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for r in rows {
+            current.insert(r.InterfaceIndex);
             let alias = ws16(&r.Alias);
             // Проверено пробником на этой машине: у физических адаптеров
             // HardwareInterface+ConnectorPresent, а WFP/QoS-ФИЛЬТРЫ висят на
@@ -824,11 +950,15 @@ fn adap_tick(g: &mut Agg) {
                     // счётчик мог сброситься — тогда дельта за тик 0
                     let dr = r.InOctets.saturating_sub(pi);
                     let dt = r.OutOctets.saturating_sub(po);
-                    // защита от резкого прыжка после пересоздания адаптера
-                    if dr > 1 << 30 {
-                        (0, dt.min(1 << 30))
-                    } else if dt > 1 << 30 {
-                        (dr.min(1 << 30), 0)
+                    // Защита от прыжка после пересоздания адаптера: потолок по
+                    // скорости канала, а не фиксированные 1 ГиБ за тик (он
+                    // обнулял реальный трафик на линках 10G+).
+                    let cap_rx = jump_cap(r.ReceiveLinkSpeed, tick_ms);
+                    let cap_tx = jump_cap(r.TransmitLinkSpeed, tick_ms);
+                    if dr > cap_rx {
+                        (0, dt.min(cap_tx))
+                    } else if dt > cap_tx {
+                        (dr.min(cap_rx), 0)
                     } else {
                         (dr, dt)
                     }
@@ -847,25 +977,26 @@ fn adap_tick(g: &mut Agg) {
                     if_type: r.Type,
                     active,
                     tunnel,
-                    rx: dr,
-                    tx: dt,
+                    // скорость за тик → байт/с по фактическому времени
+                    rx: per_sec(dr, tick_ms),
+                    tx: per_sec(dt, tick_ms),
                     rx_tot: r.InOctets,
                     tx_tot: r.OutOctets,
                 });
             }
         }
+        // адаптер мог исчезнуть (USB-донгл, VPN-подключение) — не копим старые ifIndex
+        g.adapters_prev.retain(|index, _| current.contains(index));
         FreeMibTable(tbl as *const _);
     }
     phys_down = phys_down.min(1 << 40);
     phys_up = phys_up.min(1 << 40);
+    // Храним сырой объём за тик: сессия суммирует байты, DTO переводит в байт/с
+    // по фактической длительности тика (g.tick_ms).
     g.phys_down = phys_down;
     g.phys_up = phys_up;
     g.sess_down += phys_down;
     g.sess_up += phys_up;
-    g.hist.push_back((now(), phys_down, phys_up));
-    while g.hist.front().map(|(t, _, _)| now().saturating_sub(*t) > MAX_SECS).unwrap_or(false) {
-        g.hist.pop_front();
-    }
     g.adapters = adapters;
 }
 
@@ -875,9 +1006,18 @@ fn agg_tick(cached_dns: DnsNames) {
     let pending = std::mem::take(&mut *pending_dns().lock().unwrap_or_else(|e| e.into_inner()));
     let observed_hosts = domains::snapshot();
     let vpn_active = crate::conn::vpn_core_alive();
+    // Таблица TCP-состояний не зависит от агрегатора: опрашиваем до захвата
+    // его мьютекса, чтобы не держать лок во время двух GetExtendedTcpTable.
+    let tcp_states = tcp_table();
     let cell = agg_cell();
     let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
     let t = now();
+    let mut pending_save: Option<(PathBuf, Vec<u8>)> = None;
+    // Тик может запаздывать (тяжёлый опрос таблиц, загруженная машина), поэтому
+    // скорости считаем по фактически прошедшему времени, а не как «за секунду».
+    let tick_ms = g.tick_at.elapsed().as_millis().max(1) as u64;
+    g.tick_at = Instant::now();
+    g.tick_ms = tick_ms;
     // Roll over before assigning this tick's deltas to a calendar day.
     let today = date_str(t);
     if today != g.day {
@@ -885,7 +1025,7 @@ fn agg_tick(cached_dns: DnsNames) {
         let apps = std::mem::take(&mut g.usage_apps);
         let domains = std::mem::take(&mut g.usage_doms);
         g.days.insert(old_day, DayUsage { apps, domains });
-        save(&mut g);
+        pending_save = Some(prepare_save(&mut g));
     }
     g.dns.retain(|_, (_, until)| *until > t);
     for (ip, value) in pending {
@@ -900,8 +1040,12 @@ fn agg_tick(cached_dns: DnsNames) {
         }
     }
     refresh_pids(&mut g);
-    g.tcp_states = tcp_table();
-    adap_tick(&mut g);
+    drain_net(&mut g);
+    g.tcp_states = tcp_states;
+    adap_tick(&mut g, tick_ms);
+    // Поднятый TUN-адаптер означает, что трафик приложений идёт через движок и
+    // ETW видит обе стороны одного и того же трафика.
+    let tun_active = g.adapters.iter().any(|a| a.tunnel && a.active);
 
     // дельты потоков → сессия, использование, график
     // изменяемый проход без чтения остальных полей g — иначе borrow-checker
@@ -923,8 +1067,10 @@ fn agg_tick(cached_dns: DnsNames) {
         let dout = f.outb.saturating_sub(f.pout);
         f.pin = f.inb;
         f.pout = f.outb;
-        f.din = din;
-        f.dout = dout;
+        // В карте потока храним скорость (байт/с) для DTO, а в upd передаём
+        // сырые байты за тик: ими считаются расход за день и правила объёма.
+        f.din = per_sec(din, tick_ms);
+        f.dout = per_sec(dout, tick_ms);
         if t.saturating_sub(f.last) > FLOW_IDLE {
             dead.push(k.clone());
             continue;
@@ -938,24 +1084,42 @@ fn agg_tick(cached_dns: DnsNames) {
     }
     let mut dapp: HashMap<String, (u64, u64)> = HashMap::new();
     let mut ddom: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut dpid: HashMap<u32, (u64, u64)> = HashMap::new();
     let mut report_rows = Vec::with_capacity(upd.len());
+    // Дешёвый детектор возможного двойного учёта: одна и та же пара
+    // (эффективный pid, локальный порт клиента) встретилась в одном тике у
+    // разных потоков. В норме такого быть не должно: это признак того, что
+    // поток движка переатрибутирован приложению, чей собственный поток уже
+    // учтён. Требует проверки в рантайме по логам.
+    let mut owner_ports: HashMap<(u32, u16), (IpAddr, u16)> = HashMap::new();
+    let mut dup_owner = 0u32;
     let mut owners = proxy_owners().lock().unwrap_or_else(|e| e.into_inner());
     owners.retain(|key, owner| t.saturating_sub(owner.seen) <= FLOW_IDLE || g.tcp_states.contains_key(key));
     for (k, din, dout) in upd {
         let owner = owners.get_mut(&k);
-        let (pid, nm, path, host) = if let Some(owner) = owner {
+        let (pid, nm, path, host, lport, is_owner) = if let Some(owner) = owner {
             owner.seen = t;
-            (owner.process.0, owner.process.1.clone(), owner.process.2.clone(), owner.host.clone())
+            (owner.process.0, owner.process.1.clone(), owner.process.2.clone(), owner.host.clone(), owner.client_port, true)
         } else {
-            (k.pid, name_of(&g, k.pid), g.pids.get(&k.pid).map(|p| p.path.clone()).unwrap_or_default(),
-                g.flows.get(&k).and_then(|f| f.domain.clone()).unwrap_or_else(|| k.rip.to_string()))
+            (k.pid, name_of(&g.pids, k.pid), g.pids.get(&k.pid).map(|p| p.path.clone()).unwrap_or_default(),
+                g.flows.get(&k).and_then(|f| f.domain.clone()).unwrap_or_else(|| k.rip.to_string()), k.lport, false)
         };
-        let e = dpid.entry(pid).or_insert((0, 0));
-        e.0 += din;
-        e.1 += dout;
+        if engine_side(tun_active, is_owner, &nm) {
+            // В TUN ETW видит и пакеты приложения (→ TUN), и пересылку движка к
+            // серверу: это байты одного и того же трафика. Сторона приложения
+            // уже учтена, поэтому сторону движка в расход не берём (иначе
+            // приложения/домены задваиваются, пока включён VPN).
+            // Требует проверки в рантайме: при неполном ETW-захвате стороны
+            // приложения часть трафика движка теперь не попадёт в статистику.
+            continue;
+        }
+        if owner_ports.insert((pid, lport), (k.rip, k.rport)).is_some() {
+            dup_owner += 1;
+        }
         let exact_host = g.flows.get(&k).filter(|f| f.domain_exact).and_then(|f| f.domain.as_deref()).unwrap_or("");
-        let route = crate::traffic::flow_route(k.pid, &name_of(&g, k.pid), k.tcp, k.lport, k.rport, &k.rip.to_string(), exact_host, vpn_active);
+        // Маршрут ищем по фактическому владельцу соединения (приложение), а не
+        // по pid движка: sing-box знает соединение приложения, не прокси.
+        let route_host = if is_owner { host.as_str() } else { exact_host };
+        let route = crate::traffic::flow_route(pid, &nm, k.tcp, lport, k.rport, &k.rip.to_string(), route_host, vpn_active);
         report_rows.push(crate::traffic_monitor::Delta {
             app: nm.clone(), path,
             host,
@@ -972,10 +1136,16 @@ fn agg_tick(cached_dns: DnsNames) {
         }
     }
     drop(owners);
-    for (pid, (din, dout)) in dpid {
-        let e = g.sess.entry(pid).or_insert((0, 0));
-        e.0 += din;
-        e.1 += dout;
+    if dup_owner > 0 {
+        // Не чаще раза в минуту, чтобы не залить лог ежесекундными тиками.
+        static DUP_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if t.saturating_sub(DUP_WARN.load(Ordering::Relaxed)) >= 60 {
+            DUP_WARN.store(t, Ordering::Relaxed);
+            crate::logging::log_add(
+                "trafsys",
+                &format!("возможный двойной учёт трафика: {} повторов пары (pid, порт) за тик", dup_owner),
+            );
+        }
     }
     for (nm, (din, dout)) in dapp {
         let e = g.usage_apps.entry(nm.clone()).or_insert((0, 0));
@@ -986,13 +1156,16 @@ fn agg_tick(cached_dns: DnsNames) {
             let b = dq.back_mut().unwrap();
             b.up += dout;
             b.down += din;
+            b.ms = b.ms.saturating_add(tick_ms);
         } else {
-            dq.push_back(Samp { t, up: dout, down: din });
+            dq.push_back(Samp { t, up: dout, down: din, ms: tick_ms });
         }
         while dq.front().map(|s| t.saturating_sub(s.t) > MAX_SECS).unwrap_or(false) {
             dq.pop_front();
         }
     }
+    // Буферы приложений, которые давно молчат, больше не нужны.
+    g.samples.retain(|_, dq| dq.front().map(|s| t.saturating_sub(s.t) <= MAX_SECS).unwrap_or(false));
     for (dom, (din, dout)) in ddom {
         let e = g.usage_doms.entry(dom).or_insert((0, 0));
         e.0 += din;
@@ -1002,14 +1175,20 @@ fn agg_tick(cached_dns: DnsNames) {
     if g.last_save.elapsed() >= SAVE_EVERY {
         let exp = t;
         g.dns.retain(|_, (_, until)| *until > exp);
-        save(&mut g);
+        pending_save = Some(prepare_save(&mut g));
     }
     let (physical_down, physical_up) = (g.phys_down, g.phys_up);
     drop(g);
+    // Запись истории на диск — вне мьютекса агрегатора.
+    if let Some((file, bytes)) = pending_save {
+        write_save(file, bytes);
+    }
     crate::traffic_monitor::record(t, report_rows, physical_down, physical_up, vpn_active, ALIVE.load(Ordering::Relaxed));
 }
 
-fn save(g: &mut Agg) {
+// Подготовка истории к записи под мьютексом (только память); запись на диск
+// выполняется снаружи, чтобы не блокировать сборщик и UI.
+fn prepare_save(g: &mut Agg) -> (PathBuf, Vec<u8>) {
     g.last_save = Instant::now();
     let mut days = g.days.clone();
     days.insert(
@@ -1025,10 +1204,11 @@ fn save(g: &mut Agg) {
     for k in keys.into_iter().take(keep) {
         days.remove(&k);
     }
-    if let Some(dir) = g.file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Err(e) = std::fs::write(&g.file, serde_json::json!({ "days": days }).to_string().as_bytes()) {
+    (g.file.clone(), serde_json::json!({ "days": days }).to_string().into_bytes())
+}
+
+fn write_save(file: PathBuf, bytes: Vec<u8>) {
+    if let Err(e) = crate::traffic_monitor::write_atomic(&file, &bytes) {
         crate::logging::log_add("trafsys", &format!("файл истории не записан: {}", e));
     }
 }
@@ -1039,6 +1219,13 @@ impl Agg {
             return;
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            // Битый JSON не выбрасываем молча: сохраняем копию для разбора.
+            let backup = self.file.with_extension(format!("unreadable-{}.json", now()));
+            let _ = std::fs::copy(&self.file, &backup);
+            crate::logging::log_add(
+                "trafsys",
+                &format!("файл истории повреждён, копия сохранена: {}", backup.display()),
+            );
             return;
         };
         let Some(days) = v.get("days").and_then(|x| x.as_object()) else {
@@ -1068,25 +1255,29 @@ impl Agg {
 pub fn start() {
     // Захват HTTP/SNI работает и при недоступной ETW-сессии.
     domains::start();
-    std::thread::spawn(start_etw);
-    std::thread::spawn(|| {
-        let mut last_cache = None;
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            // Чтение Windows DNS-кэша — вне общей блокировки сборщика.
-            let cached = if last_cache.map(|t: Instant| t.elapsed() >= DNS_CACHE_EVERY).unwrap_or(true) {
-                last_cache = Some(Instant::now());
-                dns_cache()
-            } else {
-                HashMap::new()
-            };
-            agg_tick(cached);
-        }
+    // Поколение фиксируем ДО запуска потока: если stop() придёт раньше,
+    // поток увидит несовпадение и не поднимет сессию заново.
+    let generation = ETW_GEN.load(Ordering::Relaxed);
+    std::thread::spawn(move || start_etw(generation));
+    // Обход DNS-кэша Windows делает до двух DnsQuery_W на запись (межпроцессные
+    // вызовы) и раньше откладывал тик на десятки-сотни мс. Теперь он идёт в
+    // своём потоке, а тик забирает готовый снимок.
+    std::thread::spawn(|| loop {
+        std::thread::sleep(DNS_CACHE_EVERY);
+        let names = dns_cache();
+        *dns_cache_slot().lock().unwrap_or_else(|e| e.into_inner()) = names;
+    });
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let cached = std::mem::take(&mut *dns_cache_slot().lock().unwrap_or_else(|e| e.into_inner()));
+        agg_tick(cached);
     });
 }
 
 // ================= DTO и команды =================
 
+/// Системное соединение. `din`/`dout` — БАЙТ/С (текущая скорость), `tin`/`tout`
+/// — БАЙТЫ за время жизни связи.
 #[derive(Serialize)]
 pub struct SysConn {
     pub id: String,
@@ -1099,9 +1290,9 @@ pub struct SysConn {
     pub lport: u16,
     pub state: String,
     pub din: u64,  // байт/с
-    pub dout: u64,
-    pub tin: u64, // всего за сессию связи
-    pub tout: u64,
+    pub dout: u64, // байт/с
+    pub tin: u64,  // всего за сессию связи, байты
+    pub tout: u64, // всего за сессию связи, байты
     pub age: u64, // сек
     pub started_at: u64, // unix-секунды, для привязки HTTP при повторном использовании порта
     pub domain: Option<String>,
@@ -1109,37 +1300,41 @@ pub struct SysConn {
     pub route: String,
 }
 
+/// Агрегат по процессу. `din`/`dout` — БАЙТ/С, `tin`/`tout` — БАЙТЫ.
 #[derive(Serialize)]
 pub struct SysProc {
     pub name: String,
     pub path: String,
     pub conns: usize,
-    pub din: u64,
-    pub dout: u64,
-    pub tin: u64,
-    pub tout: u64,
+    pub din: u64,  // байт/с
+    pub dout: u64, // байт/с
+    pub tin: u64,  // байты
+    pub tout: u64, // байты
 }
 
+/// Адаптер. `rx`/`tx` — БАЙТ/С за тик, `rx_tot`/`tx_tot` — счётчики БАЙТ.
 #[derive(Serialize)]
 pub struct SysAdap {
     pub name: String,
     pub if_type: u32,
     pub active: bool,
     pub tunnel: bool,
-    pub rx: u64,
-    pub tx: u64,
-    pub rx_tot: u64,
-    pub tx_tot: u64,
+    pub rx: u64,     // байт/с
+    pub tx: u64,     // байт/с
+    pub rx_tot: u64, // байты
+    pub tx_tot: u64, // байты
 }
 
+/// Состояние системного сборщика: `down`/`up` — БАЙТ/С по физическому
+/// аплинку, `sess_down`/`sess_up` — БАЙТЫ за сессию.
 #[derive(Serialize)]
 pub struct SysStateInfo {
     pub running: bool, // ETW-сессия жива
     pub error: Option<String>,
     pub down: u64,     // байт/с по физическому аплинку
-    pub up: u64,
-    pub sess_down: u64,
-    pub sess_up: u64,
+    pub up: u64,       // байт/с
+    pub sess_down: u64, // байты
+    pub sess_up: u64,   // байты
     pub conns: Vec<SysConn>,
     pub procs: Vec<SysProc>,
     pub adapters: Vec<SysAdap>,
@@ -1147,7 +1342,6 @@ pub struct SysStateInfo {
 
 pub fn sys_info() -> SysStateInfo {
     let vpn_active = crate::conn::vpn_core_alive();
-    let g = agg_cell().lock().unwrap_or_else(|e| e.into_inner());
     let running = ALIVE.load(Ordering::Relaxed);
     if !running {
         return SysStateInfo {
@@ -1162,33 +1356,70 @@ pub fn sys_info() -> SysStateInfo {
             adapters: Vec::new(),
         };
     }
+    // Короткий снимок под локом агрегатора: по каждой связи только нужные
+    // поля, без клонирования целиком карт pids/tcp_states/dns (они могут быть
+    // большими и держали лок агрегатора на каждый запрос UI).
+    let (views, adapters, phys_down, phys_up, sess_down, sess_up, tick_ms) = {
+        let g = agg_cell().lock().unwrap_or_else(|e| e.into_inner());
+        let t = now();
+        let views: Vec<FlowView> = g
+            .flows
+            .iter()
+            .map(|(k, f)| {
+                let (name, path) = match g.pids.get(&k.pid) {
+                    Some(p) => (p.name.clone(), p.path.clone()),
+                    None => (format!("pid {}", k.pid), String::new()),
+                };
+                FlowView {
+                    key: k.clone(),
+                    din: f.din,
+                    dout: f.dout,
+                    tin: f.inb,
+                    tout: f.outb,
+                    first: f.first,
+                    name,
+                    path,
+                    state: if k.tcp { state_str(g.tcp_states.get(k)) } else { "—".into() },
+                    domain: f.domain.clone().or_else(|| {
+                        g.dns.get(&dns_ip(k.rip))
+                            .filter(|(_, until)| *until > t)
+                            .map(|(d, _)| d.clone())
+                    }),
+                    domain_exact: f.domain_exact,
+                }
+            })
+            .collect();
+        (views, g.adapters.clone(), g.phys_down, g.phys_up, g.sess_down, g.sess_up, g.tick_ms)
+    };
+    let owners: HashMap<FlowKey, ProxyOwner> = {
+        let m = proxy_owners().lock().unwrap_or_else(|e| e.into_inner());
+        m.clone()
+    };
     // связи: живые, отсортированные по активности; серые (нулевые) — в хвост
-    let owners = proxy_owners().lock().unwrap_or_else(|e| e.into_inner());
-    let mut rows: Vec<(u64, SysConn)> = g
-        .flows
+    let rows: Vec<(u64, SysConn)> = views
         .iter()
-        .map(|(k, f)| {
-            let act = f.din + f.dout + f.inb + f.outb;
+        .map(|v| {
+            let k = &v.key;
+            let act = v.din + v.dout + v.tin + v.tout;
             let mut sc = SysConn {
-                id: format!("{}-{}-{}-{}-{}-{}", k.pid, if k.tcp { "tcp" } else { "udp" }, k.rip, k.rport, k.lport, f.first),
+                id: format!("{}-{}-{}-{}-{}-{}", k.pid, if k.tcp { "tcp" } else { "udp" }, k.rip, k.rport, k.lport, v.first),
                 pid: k.pid,
-                name: name_of(&g, k.pid),
-                path: g.pids.get(&k.pid).map(|p| p.path.clone()).unwrap_or_default(),
+                name: v.name.clone(),
+                path: v.path.clone(),
                 tcp: k.tcp,
                 rip: k.rip.to_string(),
                 rport: k.rport,
                 lport: k.lport,
-                state: if k.tcp { state_str(g.tcp_states.get(k)) } else { "—".into() },
-                din: f.din,
-                dout: f.dout,
-                tin: f.inb,
-                tout: f.outb,
-                age: now().saturating_sub(f.first),
-                started_at: f.first,
-                domain: f.domain.clone().or_else(|| g.dns.get(&dns_ip(k.rip))
-                    .filter(|(_, until)| *until > now()).map(|(d, _)| d.clone())),
-                domain_exact: f.domain_exact,
-                route: crate::traffic::flow_route(k.pid, &name_of(&g, k.pid), k.tcp, k.lport, k.rport, &k.rip.to_string(), if f.domain_exact { f.domain.as_deref().unwrap_or("") } else { "" }, vpn_active),
+                state: v.state.clone(),
+                din: v.din,
+                dout: v.dout,
+                tin: v.tin,
+                tout: v.tout,
+                age: now().saturating_sub(v.first),
+                started_at: v.first,
+                domain: v.domain.clone(),
+                domain_exact: v.domain_exact,
+                route: String::new(),
             };
             if let Some(owner) = owners.get(k) {
                 sc.pid = owner.process.0;
@@ -1198,16 +1429,30 @@ pub fn sys_info() -> SysStateInfo {
                 sc.domain = Some(owner.host.clone());
                 sc.domain_exact = true;
             }
+            // Маршрут — по фактическому владельцу и его локальному порту,
+            // иначе строка движка искалась бы под pid прокси.
+            sc.route = crate::traffic::flow_route(sc.pid, &sc.name, k.tcp, sc.lport, k.rport, &k.rip.to_string(),
+                if sc.domain_exact { sc.domain.as_deref().unwrap_or("") } else { "" }, vpn_active);
             (act, sc)
         })
         .collect();
-    drop(owners);
+    // Один и тот же поток мог попасть в карту дважды: от приложения (локальный
+    // прокси не на loopback) и от движка после переатрибуции. Оставляем по
+    // финальному ключу соединения строку с наибольшим объёмом.
+    let mut unique: HashMap<(u32, u16, u16, String, Option<String>), (u64, SysConn)> = HashMap::new();
+    for (act, sc) in rows {
+        let key = (sc.pid, sc.lport, sc.rport, sc.rip.clone(), sc.domain.clone());
+        match unique.get(&key) {
+            Some((prev, _)) if *prev >= act => {}
+            _ => { unique.insert(key, (act, sc)); }
+        }
+    }
+    let mut rows: Vec<(u64, SysConn)> = unique.into_values().collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0));
-    rows.truncate(CONNS_MAX);
-    let conns: Vec<SysConn> = rows.into_iter().map(|(_, c)| c).collect();
-    // агрегат по процессам
+    // агрегат по процессам считаем до обрезки списка соединений: иначе
+    // активный сейчас, но немногословный процесс терялся в хвосте.
     let mut agg: HashMap<String, (usize, u64, u64, u64, u64, String)> = HashMap::new();
-    for c in &conns {
+    for (_, c) in &rows {
         let e = agg
             .entry(c.name.clone())
             .or_insert_with(|| (0, 0, 0, 0, 0, c.path.clone()));
@@ -1220,6 +1465,7 @@ pub fn sys_info() -> SysStateInfo {
             e.5 = c.path.clone();
         }
     }
+    let conns: Vec<SysConn> = rows.into_iter().take(CONNS_MAX).map(|(_, c)| c).collect();
     let mut procs: Vec<SysProc> = agg
         .into_iter()
         .map(|(name, (conns, din, dout, tin, tout, path))| SysProc {
@@ -1232,19 +1478,24 @@ pub fn sys_info() -> SysStateInfo {
             tout,
         })
         .collect();
-    procs.sort_by(|a, b| (b.tin + b.tout).cmp(&(a.tin + a.tout)));
+    // Комментарий обещает «активность»: сначала текущая скорость, объём — как
+    // тай-брейк для простаивающих.
+    procs.sort_by(|a, b| {
+        (b.din + b.dout)
+            .cmp(&(a.din + a.dout))
+            .then_with(|| (b.tin + b.tout).cmp(&(a.tin + a.tout)))
+    });
     procs.truncate(60);
     SysStateInfo {
         running: true,
         error: None,
-        down: g.phys_down,
-        up: g.phys_up,
-        sess_down: g.sess_down,
-        sess_up: g.sess_up,
+        down: per_sec(phys_down, tick_ms),
+        up: per_sec(phys_up, tick_ms),
+        sess_down,
+        sess_up,
         conns,
         procs,
-        adapters: g
-            .adapters
+        adapters: adapters
             .iter()
             .map(|a| SysAdap {
                 name: a.name.clone(),
@@ -1260,23 +1511,30 @@ pub fn sys_info() -> SysStateInfo {
     }
 }
 
+/// Расход за день: `apps`/`domains`/`week_apps` — пары (отдано, принято) в
+/// БАЙТАХ, `week` — ГБ (f64) за последние 7 дней.
 #[derive(Serialize)]
 pub struct SysUsageInfo {
     pub day: String,
-    pub apps: HashMap<String, (u64, u64)>,
-    pub domains: HashMap<String, (u64, u64)>,
-    pub week: f64, // GB за последние 7 дней
+    pub apps: HashMap<String, (u64, u64)>,    // (up, down) байты
+    pub domains: HashMap<String, (u64, u64)>, // (up, down) байты
+    pub week: f64,                           // ГБ за последние 7 дней
     pub week_apps: HashMap<String, (u64, u64)>,
 }
 
 pub fn usage_info() -> SysUsageInfo {
     let t = now();
-    let g = agg_cell().lock().unwrap_or_else(|e| e.into_inner());
-    let mut week_bytes = g.usage_apps.values().map(|(u, d)| u + d).sum::<u64>();
-    let mut week_apps: HashMap<String, (u64, u64)> = g.usage_apps.clone();
+    // Короткий снимок под локом: копии карт, расчёт недели — без него.
+    let (day, usage_apps, usage_doms, days) = {
+        let g = agg_cell().lock().unwrap_or_else(|e| e.into_inner());
+        (g.day.clone(), g.usage_apps.clone(), g.usage_doms.clone(), g.days.clone())
+    };
+    let mut week_bytes = usage_apps.values().map(|(u, d)| u + d).sum::<u64>();
+    let mut week_apps: HashMap<String, (u64, u64)> = usage_apps.clone();
     for i in 1..7 {
-        let k = date_str(t - i as u64 * 86400);
-        if let Some(d) = g.days.get(&k) {
+        // Календарные дни: t - 86400 ломается на переходах DST.
+        let k = crate::traffic_monitor::local_date_days_ago(t, i as u64);
+        if let Some(d) = days.get(&k) {
             week_bytes += d.apps.values().map(|(u, dn)| u + dn).sum::<u64>();
             for (n, (u, dn)) in &d.apps {
                 let e = week_apps.entry(n.clone()).or_insert((0, 0));
@@ -1286,9 +1544,9 @@ pub fn usage_info() -> SysUsageInfo {
         }
     }
     SysUsageInfo {
-        day: g.day.clone(),
-        apps: g.usage_apps.clone(),
-        domains: g.usage_doms.clone(),
+        day,
+        apps: usage_apps,
+        domains: usage_doms,
         week: week_bytes as f64 / 1e9,
         week_apps,
     }
@@ -1296,7 +1554,7 @@ pub fn usage_info() -> SysUsageInfo {
 
 #[derive(Serialize)]
 pub struct SysPoint {
-    pub t: String, // «ЧЧ:ММ» конца ведра
+    pub t: String, // «ЧЧ:ММ» ведра в ЛОКАЛЬНОМ времени
     pub apps: HashMap<String, f64>, // Мбит/с по приложениям (приём)
 }
 
@@ -1309,18 +1567,28 @@ pub fn chart(range: &str) -> Vec<SysPoint> {
     };
     let npts = (span / bucket) as usize;
     let t = now();
-    let mut acc: HashMap<String, Vec<u64>> = HashMap::new();
+    // Календарные вёдра: последнее (текущее) неполное и нормируется отдельно.
+    let now_bucket = t / bucket;
+    let mut acc: HashMap<String, Vec<f64>> = HashMap::new();
     {
-        let g = agg_cell().lock().unwrap_or_else(|e| e.into_inner());
-        for (app, dq) in &g.samples {
+        // короткий снимок: агрегация по ведрам идёт уже без лока сборщика
+        let samples = {
+            let g = agg_cell().lock().unwrap_or_else(|e| e.into_inner());
+            g.samples.clone()
+        };
+        for (app, dq) in &samples {
             for s in dq.iter() {
-                let age = t.saturating_sub(s.t);
-                if age >= span {
+                // Тик мог занять больше секунды: его байты распределяем по
+                // вёдрам пропорционально покрытому времени, иначе задержка
+                // тика завышала бы скорость графика.
+                let parts = crate::traffic_monitor::bucket_shares(s.t, s.ms, bucket, now_bucket, npts as u64);
+                if parts.is_empty() {
                     continue;
                 }
-                let idx = npts - 1 - (age / bucket) as usize;
-                let v = acc.entry(app.clone()).or_insert_with(|| vec![0u64; npts]);
-                v[idx] += s.down;
+                let v = acc.entry(app.clone()).or_insert_with(|| vec![0.0; npts]);
+                for (idx, share) in parts {
+                    v[idx] += s.down as f64 * share;
+                }
             }
         }
     }
@@ -1328,14 +1596,17 @@ pub fn chart(range: &str) -> Vec<SysPoint> {
     let mut out = Vec::with_capacity(npts);
     for i in 0..npts {
         let mut apps = HashMap::new();
+        let start = now_bucket.saturating_sub(npts as u64 - 1 - i as u64) * bucket;
+        // последнее ведро ещё не заполнилось: делим на прошедшую часть
+        let width = if i + 1 == npts { (t % bucket + 1).max(1) } else { bucket };
         for n in &names {
             let bytes = acc.get(n).unwrap()[i];
-            if bytes > 0 {
-                apps.insert(n.clone(), bytes as f64 * 8.0 / bucket as f64 / 1e6);
+            if bytes > 0.0 {
+                apps.insert(n.clone(), bytes * 8.0 / width as f64 / 1e6);
             }
         }
         out.push(SysPoint {
-            t: hhmm(t.saturating_sub((npts as u64 - 1 - i as u64) * bucket)),
+            t: hhmm((start + bucket - 1).min(t)),
             apps,
         });
     }
@@ -1343,6 +1614,57 @@ pub fn chart(range: &str) -> Vec<SysPoint> {
 }
 
 fn hhmm(secs: u64) -> String {
-    let s = secs % 86400;
-    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+    chrono::Local
+        .timestamp_opt(secs as i64, 0)
+        .single()
+        .map(|d| d.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_sec_scales_by_actual_tick() {
+        assert_eq!(per_sec(1000, 1000), 1000); // ровный тик
+        assert_eq!(per_sec(1000, 2000), 500); // запоздавший тик не завышает
+        assert_eq!(per_sec(5, 0), 5000); // защита от деления на ноль
+    }
+
+    #[test]
+    fn counter_jump_cap_follows_link_speed() {
+        // 1 Гбит/с за секунду ≈ 125 МБ, с запасом ×2 = 250 МБ: 1 ГиБ не проходит.
+        assert_eq!(jump_cap(1_000_000_000, 1000), 250_000_000);
+        // На 10G-линке реальная дельта 1.2 ГиБ за тик не должна обнуляться.
+        assert!(jump_cap(10_000_000_000, 1000) > 1 << 30);
+        // Запоздавший тик масштабирует потолок временем тика.
+        assert_eq!(jump_cap(1_000_000_000, 2000), 500_000_000);
+        // Неизвестная скорость драйвера: щедрый потолок, а не обнуление.
+        assert_eq!(jump_cap(0, 1000), 1 << 40);
+    }
+
+    #[test]
+    fn engine_side_is_excluded_only_in_tun_mode() {
+        assert!(engine_side(true, false, "sing-box"));
+        assert!(engine_side(true, false, "sing-box.exe"));
+        // Не TUN: поток движка может быть единственным учтённым (proxy-режим).
+        assert!(!engine_side(false, false, "sing-box"));
+        // Переатрибутированный движок принадлежит приложению.
+        assert!(!engine_side(true, true, "sing-box"));
+        // Обычное приложение не транспорт.
+        assert!(!engine_side(true, false, "browser"));
+    }
+
+    #[test]
+    fn tcp_recv_keeps_local_side_as_source() {
+        let local: IpAddr = "192.0.2.10".parse().unwrap();
+        let server: IpAddr = "203.0.113.5".parse().unwrap();
+        // TCP: и send, и recv — локальная сторона в saddr/sport
+        assert_eq!(endpoints(local, 50000, server, 443, true, true), (server, 443, 50000));
+        assert_eq!(endpoints(local, 50000, server, 443, true, false), (server, 443, 50000));
+        // UDP recv разворачивает стороны по направлению пакета
+        assert_eq!(endpoints(server, 53, local, 40000, false, false), (server, 53, 40000));
+        assert_eq!(endpoints(local, 40000, server, 53, false, true), (server, 53, 40000));
+    }
 }

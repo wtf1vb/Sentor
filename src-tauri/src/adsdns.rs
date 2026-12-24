@@ -11,9 +11,9 @@
 // 5) цепочка апстримов резолвера заканчивается исходными DNS адаптеров из
 //    бэкапа: прямой UDP 53 наружу операторы часто перекрывают.
 use std::net::UdpSocket;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,8 +35,22 @@ pub(crate) struct DnsState {
     // его появления эти поля пусты
     #[serde(default)]
     port: u16,
+    // Токен лежит открытым текстом в adsdns_state.json. Без новых зависимостей
+    // сузить ACL нельзя: файл перезаписывается атомарным rename каждые 2 с, и
+    // права сбрасываются вместе с inode. Остаются права папки tools: в профиле
+    // пользователя (LOCALAPPDATA) файл доступен только ему; если tools оказался
+    // в C:\NetTools или ProgramData, доступ шире — известное ограничение.
+    // Токен живёт только пока работает резолвер и закрыт от сети (127.0.0.1).
     #[serde(default)]
     token: String,
+    // Слушает ли резолвер [::1]:53. В старых heartbeat-файлах поля нет —
+    // считаем, что слушает: поведение до согласования не меняется.
+    #[serde(default = "default_true")]
+    v6: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn now_unix() -> u64 {
@@ -55,9 +69,14 @@ pub fn adsdns_running(tools: &Path) -> bool {
     }
 }
 
-// heartbeat пишет сам резолвер (dnsengine::run) каждые 2 с
-pub(crate) fn write_heartbeat(tools: &Path, port: u16, token: &str) {
-    let st = DnsState { pid: std::process::id(), at: now_unix(), port, token: token.to_string() };
+// Слушает ли живой резолвер IPv6: старый heartbeat без поля считается «да»
+fn resolver_v6(tools: &Path) -> bool {
+    read_state(tools).map(|s| s.v6).unwrap_or(true)
+}
+
+// heartbeat пишет сам резолвер (dnsengine::run) каждые 2 с; v6 — слушает ли он [::1]:53
+pub(crate) fn write_heartbeat(tools: &Path, port: u16, token: &str, v6: bool) {
+    let st = DnsState { pid: std::process::id(), at: now_unix(), port, token: token.to_string(), v6 };
     let _ = crate::store::atomic_write_json(&paths::adsdns_state_file(tools), &st);
 }
 
@@ -119,13 +138,51 @@ fn dns_probe() -> bool {
         if sock.send_to(&req, ("127.0.0.1", PORT)).is_err() {
             return false;
         }
-        if let Ok((n, _)) = sock.recv_from(&mut buf) {
-            if crate::dnsupstream::query_id(&buf[..n]) == Some(crate::dnsengine::SELF_TEST_ID) {
+        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+            // Ответ должен прийти именно от нашего резолвера: пакет с тем же id
+            // от чужого процесса на другом адресе/порту ничего не доказывает
+            if from.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) || from.port() != PORT {
+                continue;
+            }
+            if probe_response_ok(&buf[..n], &req) {
                 return true;
             }
         }
     }
     false
+}
+
+// Ответ пригоден, только если это ответ на НАШ вопрос: тот же id, флаг QR,
+// совпадающие имя (без учёта регистра), тип и класс, и осмысленный результат.
+// Проверки одного id мало: чужой локальный DNS тоже вернёт его в ответе.
+fn probe_response_ok(response: &[u8], query: &[u8]) -> bool {
+    if response.len() < 12 || query.len() < 16 {
+        return false;
+    }
+    if response[0..2] != query[0..2] || response[2] & 0x80 == 0 {
+        return false;
+    }
+    // build_query кладёт ровно один вопрос в конец пакета
+    let q_end = query.len();
+    if response.len() < q_end {
+        return false;
+    }
+    let name_end = q_end - 4;
+    let same_name = response[12..name_end]
+        .iter()
+        .zip(&query[12..name_end])
+        .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    if !same_name || response[name_end..q_end] != query[name_end..q_end] {
+        return false;
+    }
+    match response[3] & 0x0F {
+        // Успешный ответ обязан содержать адресные записи (в т.ч. страницу
+        // блокировки — 127.0.0.1/0.0.0.0), NXDOMAIN тоже валиден
+        0 => !crate::dnsupstream::address_answers(response).is_empty(),
+        3 => true,
+        // SERVFAIL/REFUSED/мусор не доказывают живого резолвера
+        _ => false,
+    }
 }
 
 // последние события резолвера одной строкой — почему тестовый запрос не прошёл
@@ -151,6 +208,12 @@ fn failure_reason(tools: &Path) -> String {
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 struct AdapterDns {
     name: String,
+    // AdapterName из системы ({GUID}). FriendlyName может смениться (USB-модем,
+    // переустановка драйвера), GUID — нет. В бэкапах прежних версий поля нет;
+    // пустой GUID не сериализуется, чтобы контрольная сумма старых бэкапов
+    // осталась прежней.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    guid: String,
     dns: Vec<String>,
     // DNS получался автоматически (DHCP/RA), а не был задан вручную: так его и
     // вернуть. В бэкапах прежних версий полей нет — там всё статическое
@@ -175,11 +238,24 @@ unsafe fn wide_text(ptr: *const u16) -> String {
     if ptr.is_null() {
         return String::new();
     }
+    // MAX_PATH: имена и описания адаптеров короткие, а битый указатель без
+    // ограничения увёл бы обход в чужую память до случайного нуля
+    const MAX: usize = 260;
     let mut len = 0usize;
-    while *ptr.add(len) != 0 {
+    while len < MAX && *ptr.add(len) != 0 {
         len += 1;
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+// Канонический вид IPv6 (со сжатием нулей): «::1», а не «0:0:0:0:0:0:0:1».
+// Все сравнения «наш/чужой» ниже идут по разобранному адресу, но в netsh и
+// бэкап должна попадать нормальная запись.
+fn ipv6_text(bytes: &[u8]) -> String {
+    let mut octets = [0u8; 16];
+    let len = bytes.len().min(16);
+    octets[..len].copy_from_slice(&bytes[..len]);
+    std::net::Ipv6Addr::from(octets).to_string()
 }
 
 // only_up — только подключённые адаптеры: на них переключаем DNS. Для
@@ -219,18 +295,19 @@ fn list_adapters(only_up: bool) -> Vec<AdapterDns> {
                     while !d.is_null() {
                         let da = &*d;
                         let sa = da.Address.lpSockaddr;
-                        if !sa.is_null() && da.Address.iSockaddrLength >= 16 {
+                        if !sa.is_null() {
                             let family = *(sa as *const u16);
-                            if family == 2 {
+                            // Размер проверяем для КАЖДОГО семейства: общих 16 байт
+                            // мало для SOCKADDR_IN6 (28), чтение 16 байт по смещению 8
+                            // выходило за пределы структуры
+                            if family == 2 && da.Address.iSockaddrLength >= 16 {
                                 // AF_INET: IPv4 по смещению 4
                                 let ip = std::slice::from_raw_parts((sa as *const u8).add(4), 4);
                                 dns.push(format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]));
-                            } else if family == 23 {
-                                // AF_INET6: IPv6 по смещению 8 (16 байт)
+                            } else if family == 23 && da.Address.iSockaddrLength >= 28 {
+                                // AF_INET6 (sizeof(SOCKADDR_IN6) == 28): IPv6 по смещению 8
                                 let ip = std::slice::from_raw_parts((sa as *const u8).add(8), 16);
-                                let seg: Vec<String> =
-                                    (0..8).map(|k| format!("{:x}", ((ip[k * 2] as u16) << 8) | ip[k * 2 + 1] as u16)).collect();
-                                dns.push(seg.join(":"));
+                                dns.push(ipv6_text(ip));
                             }
                         }
                         d = da.Next;
@@ -240,12 +317,15 @@ fn list_adapters(only_up: bool) -> Vec<AdapterDns> {
                     } else {
                         std::ffi::CStr::from_ptr(a.AdapterName.cast()).to_string_lossy().into_owned()
                     };
+                    let dhcp = static_dns(&guid, false).is_empty();
+                    let dhcp6 = static_dns(&guid, true).is_empty();
                     out.push(AdapterDns {
                         name,
+                        guid,
                         dns,
                         tunnel: is_tunnel(a.IfType, &wide_text(a.Description)),
-                        dhcp: static_dns(&guid, false).is_empty(),
-                        dhcp6: static_dns(&guid, true).is_empty(),
+                        dhcp,
+                        dhcp6,
                     });
                 }
             }
@@ -255,26 +335,93 @@ fn list_adapters(only_up: bool) -> Vec<AdapterDns> {
     out
 }
 
-// DNS адаптера смотрит только на наш резолвер
+// Наш ли адрес резолвера: 127.0.0.1 или ::1. Сравниваем разобранные адреса, а
+// не строки: система отдаёт IPv6 в своей форме («::1»), а бэкап прежней версии
+// мог сохранить «0:0:0:0:0:0:0:1»; IPv4-mapped запись (::ffff:127.0.0.1)
+// проверяется как IPv4.
+fn is_ours(text: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let Ok(ip) = text.trim_matches(['[', ']']).parse::<IpAddr>() else {
+        return false;
+    };
+    match ip {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4 == Ipv4Addr::LOCALHOST,
+            None => v6 == Ipv6Addr::LOCALHOST,
+        },
+    }
+}
+
+// Семейство записи: true для IPv6. IPv4-mapped форма считается IPv4 — netsh
+// получил бы её как обычный IPv4-адрес.
+fn is_v6(text: &str) -> bool {
+    match text.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => v6.to_ipv4_mapped().is_none(),
+        _ => false,
+    }
+}
+
+// Адаптер хоть одной записью смотрит на наш резолвер. Раньше требовались ВСЕ
+// записи: если netsh переключил только IPv4, адаптер оставался «смешанным» и
+// никогда не восстанавливался (127.0.0.1 навсегда).
 fn ours(dns: &[String]) -> bool {
-    !dns.is_empty() && dns.iter().all(|d| d == "127.0.0.1" || d == "::1")
+    dns.iter().any(|d| is_ours(d))
+}
+
+// То же по семейству: восстанавливаем только то, что действительно наше
+fn ours_family(dns: &[String], v6: bool) -> bool {
+    dns.iter().any(|d| is_ours(d) && is_v6(d) == v6)
+}
+
+// Полностью ли DNS адаптера наш: для переключения нужен именно такой, иначе
+// в списке остался бы чужой сервер, которому запросы уйдут мимо резолвера.
+// v6=false: резолвер не слушает IPv6 — записи этого семейства не трогаем и
+// чужими не считаем.
+fn fully_ours(dns: &[String], v6: bool) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    !dns.is_empty()
+        && dns.iter().all(|d| match d.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => v4 == Ipv4Addr::LOCALHOST,
+            Ok(IpAddr::V6(addr)) => match addr.to_ipv4_mapped() {
+                Some(v4) => v4 == Ipv4Addr::LOCALHOST,
+                None => !v6 || addr == Ipv6Addr::LOCALHOST,
+            },
+            Err(_) => false,
+        })
 }
 
 // адаптеры, через которые Windows может резолвить мимо нас: не туннель (у
 // VPN свой DNS), с настроенными DNS (адаптер без DNS — виртуальный
-// коммутатор, WSL — не в счёт: в пустой список запросы не уходят) и не наш
-fn foreign(adapters: &[AdapterDns]) -> Vec<&AdapterDns> {
-    adapters.iter().filter(|a| !a.tunnel && !a.dns.is_empty() && !ours(&a.dns)).collect()
+// коммутатор, WSL — не в счёт: в пустой список запросы не уходят) и не полностью наш
+fn foreign(adapters: &[AdapterDns], v6: bool) -> Vec<&AdapterDns> {
+    adapters.iter().filter(|a| !a.tunnel && !a.dns.is_empty() && !fully_ours(&a.dns, v6)).collect()
 }
 
 fn describe(a: &AdapterDns) -> String {
     format!("«{}» — {}", a.name, a.dns.join(", "))
 }
 
+// Тот же адаптер: GUID надёжнее FriendlyName (его можно переименовать, а два
+// адаптера могут называться одинаково). Если GUID нет хотя бы с одной стороны
+// (старый бэкап), остаётся сравнение по имени.
+fn same_adapter(a: &AdapterDns, b: &AdapterDns) -> bool {
+    if !a.guid.is_empty() && !b.guid.is_empty() {
+        a.guid.eq_ignore_ascii_case(&b.guid)
+    } else {
+        a.name == b.name
+    }
+}
+
 // подключённые адаптеры, всё ещё смотрящие на чужие DNS: текст для сообщения
 pub fn foreign_dns() -> Option<String> {
+    foreign_dns_with(true)
+}
+
+// v6=false: IPv6-записи адаптеров не наши и не чужие одновременно
+fn foreign_dns_with(v6: bool) -> Option<String> {
     let adapters = list_adapters(true);
-    let left = foreign(&adapters);
+    let left = foreign(&adapters, v6);
     (!left.is_empty()).then(|| left.iter().map(|a| describe(a)).collect::<Vec<_>>().join("; "))
 }
 
@@ -296,6 +443,17 @@ fn adapter_arg(name: &str) -> String {
     format!("name={}", name)
 }
 
+// Имя адаптера уходит в аргумент netsh: NUL и перевод строки в командной
+// строке недопустимы (имя приходит извне бэкапа или ОС)
+fn usable_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(char::is_control)
+}
+
+// DNS-сервер из бэкапа попадает в аргумент address=: только настоящий IP
+fn usable_ip(ip: &str) -> bool {
+    ip.parse::<std::net::IpAddr>().is_ok()
+}
+
 // validate=no: резолвер только что проверен тестовым запросом, а сама
 // команда — перечитыванием адаптеров. Иначе netsh шлёт запрос новому серверу
 // сам (лишняя строка в журнале) и при его неудаче настройку откатывает
@@ -303,8 +461,10 @@ fn set_static_args(name: &str, ip: &str, v6: bool) -> Vec<String> {
     dns_args(v6, &["set", "dns", &adapter_arg(name), "source=static", &format!("address={}", ip), "register=primary", "validate=no"])
 }
 
-fn add_dns_args(name: &str, ip: &str, v6: bool) -> Vec<String> {
-    dns_args(v6, &["add", "dns", &adapter_arg(name), &format!("address={}", ip), "index=2", "validate=no"])
+// index=2, 3, …: netsh вставляет каждый следующий сервер на указанную позицию,
+// и с постоянным index=2 порядок вторичных DNS переворачивался
+fn add_dns_args(name: &str, ip: &str, v6: bool, index: usize) -> Vec<String> {
+    dns_args(v6, &["add", "dns", &adapter_arg(name), &format!("address={}", ip), &format!("index={}", index), "validate=no"])
 }
 
 fn dhcp_args(name: &str, v6: bool) -> Vec<String> {
@@ -363,12 +523,19 @@ fn static_dns(guid: &str, v6: bool) -> String {
     unsafe {
         let mut key: HKEY = std::ptr::null_mut();
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(&subkey).as_ptr(), 0, KEY_QUERY_VALUE, &mut key) == 0 {
-            let mut buf = [0u16; 512];
-            let mut size = std::mem::size_of_val(&buf) as u32;
             let mut kind = 0;
-            if RegQueryValueExW(key, wide("NameServer").as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr().cast(), &mut size) == 0 {
-                let len = (size as usize / 2).saturating_sub(1).min(buf.len());
-                text = String::from_utf16_lossy(&buf[..len]);
+            let mut size: u32 = 0;
+            // Размер узнаём заранее: фиксированные 512 u16 на длинном списке
+            // серверов давали ERROR_MORE_DATA, и адаптер ошибочно считался DHCP
+            if RegQueryValueExW(key, wide("NameServer").as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut size) == 0
+                && size >= 2
+            {
+                let mut buf = vec![0u8; size as usize];
+                if RegQueryValueExW(key, wide("NameServer").as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr().cast(), &mut size) == 0 {
+                    let units: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    text = String::from_utf16_lossy(&units[..len]);
+                }
             }
             RegCloseKey(key);
         }
@@ -376,24 +543,170 @@ fn static_dns(guid: &str, v6: bool) -> String {
     text.trim().to_string()
 }
 
+// Чтение бэкапа исходных DNS. Повреждённый файл НЕ затирается: откладывается
+// в .corrupt-<timestamp> с предупреждением, и только потом пишется новый.
+// Версия и контрольная сумма бэкапа: повреждённый файл не должен молча
+// превращаться в «исходных серверов нет» — это вернуло бы адаптер в DHCP.
+// Старый формат (просто массив записей) по-прежнему читается.
+const BACKUP_VERSION: u32 = 2;
+
+#[derive(Serialize, Deserialize)]
+struct BackupFile {
+    version: u32,
+    checksum: u64,
+    entries: Vec<AdapterDns>,
+}
+
+// FNV-1a по сериализованным записям: дешёвая проверка целостности без зависимостей
+fn backup_checksum(entries: &[AdapterDns]) -> u64 {
+    let bytes = serde_json::to_vec(entries).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+fn backup_prev_path(path: &Path) -> PathBuf {
+    path.with_extension("json.prev")
+}
+
+fn parse_backup(data: &[u8]) -> Result<Vec<AdapterDns>, String> {
+    if let Ok(file) = serde_json::from_slice::<BackupFile>(data) {
+        if file.version != BACKUP_VERSION {
+            return Err(format!("неизвестная версия бэкапа DNS: {}", file.version));
+        }
+        if backup_checksum(&file.entries) != file.checksum {
+            return Err("контрольная сумма бэкапа DNS не совпала".into());
+        }
+        return Ok(file.entries);
+    }
+    serde_json::from_slice::<Vec<AdapterDns>>(data).map_err(|e| format!("бэкап DNS не разобран: {}", e))
+}
+
+// Исходные DNS адаптеров из бэкапа для цепочки апстримов (dnsupstream):
+// разбор общий с восстановлением, поэтому новый формат с версией и контрольной
+// суммой читается так же, как старый массив записей. Пустой список при ошибке:
+// резервный tier просто не появится, защита продолжит работать без него.
+pub(crate) fn backup_servers(tools: &Path) -> Vec<String> {
+    let Ok(data) = std::fs::read(paths::adsdns_backup_file(tools)) else {
+        return Vec::new();
+    };
+    match parse_backup(&data) {
+        Ok(entries) => entries.into_iter().flat_map(|a| a.dns).collect(),
+        Err(error) => {
+            log_add("adsdns", &format!("бэкап DNS для цепочки апстримов не прочитан: {}", error));
+            Vec::new()
+        }
+    }
+}
+
+fn write_backup(path: &Path, entries: &[AdapterDns]) -> Result<(), String> {
+    // Прошлая копия: если основной файл однажды повредится, исходные серверы
+    // будет откуда восстановить
+    if let Ok(data) = std::fs::read(path) {
+        if let Ok(previous) = parse_backup(&data) {
+            let prev = BackupFile { version: BACKUP_VERSION, checksum: backup_checksum(&previous), entries: previous };
+            let _ = crate::store::atomic_write_json(&backup_prev_path(path), &prev);
+        }
+    }
+    let file = BackupFile { version: BACKUP_VERSION, checksum: backup_checksum(entries), entries: entries.to_vec() };
+    crate::store::atomic_write_json(path, &file)
+        .map_err(|e| format!("бэкап DNS не записан: {} — переключение отменено", e))
+}
+
+// Итог чтения бэкапа. Missing (файла нет вовсе) отличается от Lost (бэкап был,
+// но повреждён и отложен без прошлой копии): восстановление в Lost не должно
+// уводить адаптеры в DHCP, будто исходных серверов никогда не было.
+enum BackupLoad {
+    Entries(Vec<AdapterDns>),
+    Missing,
+    Lost(String),
+}
+
+fn load_backup(path: &Path) -> Result<BackupLoad, String> {
+    let prev_path = backup_prev_path(path);
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Основной файл пропал, но осталась прошлая копия
+            return match std::fs::read(&prev_path).map_err(|e| e.to_string()).and_then(|data| parse_backup(&data)) {
+                Ok(entries) => {
+                    let _ = write_backup(path, &entries);
+                    log_add("adsdns", "бэкап DNS восстановлен из прошлой копии");
+                    Ok(BackupLoad::Entries(entries))
+                }
+                // прошлая копия есть, но не читается: это потеря, а не «серверов нет»
+                Err(_) if prev_path.exists() => Ok(BackupLoad::Lost("бэкап DNS пропал, а прошлая копия не прочитана".into())),
+                Err(_) => Ok(BackupLoad::Missing),
+            };
+        }
+        Err(error) => return Err(format!("бэкап DNS не прочитан: {} — переключение отменено", error)),
+    };
+    match parse_backup(&data) {
+        Ok(entries) => Ok(BackupLoad::Entries(entries)),
+        Err(error) => {
+            // Повреждён основной: сначала пробуем прошлую копию
+            if let Ok(entries) = std::fs::read(&prev_path).map_err(|e| e.to_string()).and_then(|data| parse_backup(&data)) {
+                // ads_dns_backup.json → ads_dns_backup.json.corrupt-<timestamp>
+                let corrupt = path.with_extension(format!("json.corrupt-{}", now_unix()));
+                let _ = std::fs::rename(path, &corrupt);
+                let _ = write_backup(path, &entries);
+                log_add("adsdns", &format!("бэкап DNS повреждён ({}): восстановлен из прошлой копии, повреждённый сохранён как {}", error, corrupt.display()));
+                return Ok(BackupLoad::Entries(entries));
+            }
+            // Прошлой копии нет: отложить повреждённый, а не перезаписывать
+            let corrupt = path.with_extension(format!("json.corrupt-{}", now_unix()));
+            match std::fs::rename(path, &corrupt) {
+                Ok(()) => {
+                    log_add("adsdns", &format!("бэкап DNS повреждён ({}): сохранён как {}", error, corrupt.display()));
+                    Ok(BackupLoad::Lost(format!("бэкап DNS повреждён ({}), прошлой копии нет", error)))
+                }
+                Err(e) => {
+                    log_add("adsdns", &format!("бэкап DNS повреждён ({}), отложить не удалось: {}", error, e));
+                    Err(format!("бэкап DNS повреждён и не отложен: {} — переключение отменено", e))
+                }
+            }
+        }
+    }
+}
+
 // бэкап исходных DNS: при первом переключении — все адаптеры, позже — только
 // появившиеся (защита работала, а адаптер поднялся): иначе восстановление
 // вернёт новый адаптер в DHCP вместо серверов пользователя. Адаптеры без DNS
 // и с нашим DNS в бэкап не попадают — восстановить наш значило бы оставить
 // всё как есть
-fn backup_dns(tools: &Path, adapters: &[AdapterDns]) -> Result<(), String> {
+fn backup_dns(tools: &Path, adapters: &[AdapterDns], v6: bool) -> Result<(), String> {
     let path = paths::adsdns_backup_file(tools);
-    let mut backup: Vec<AdapterDns> =
-        std::fs::read(&path).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+    let mut backup = match load_backup(&path)? {
+        BackupLoad::Entries(entries) => entries,
+        BackupLoad::Missing => Vec::new(),
+        // Повреждённый файл уже отложен в .corrupt-*: начинаем новый бэкап,
+        // иначе одна битая копия навсегда мешала бы включить защиту
+        BackupLoad::Lost(why) => {
+            log_add("adsdns", &format!("{} — начинаю новый бэкап DNS", why));
+            Vec::new()
+        }
+    };
     let mut added = false;
-    for a in foreign(adapters) {
-        if !backup.iter().any(|b| b.name == a.name) {
-            backup.push(a.clone());
+    for a in foreign(adapters, v6) {
+        if !backup.iter().any(|b| same_adapter(b, a)) {
+            // Наш адрес в «исходные» не пишем: адаптер мог быть переключён
+            // частично (только IPv4), и восстановление вернуло бы 127.0.0.1
+            let mut entry = a.clone();
+            entry.dns.retain(|d| !is_ours(d));
+            if entry.dns.is_empty() {
+                // исходных серверов не осталось — восстанавливать нечего,
+                // restore вернёт такое семейство на DHCP
+                continue;
+            }
+            backup.push(entry);
             added = true;
         }
     }
     if added {
-        crate::store::atomic_write_json(&path, &backup).map_err(|e| format!("бэкап DNS не записан: {} — переключение отменено", e))?;
+        write_backup(&path, &backup)?;
     }
     Ok(())
 }
@@ -403,29 +716,51 @@ fn set_adapter_dns(tools: &Path) -> Result<(), String> {
     if adapters.is_empty() {
         return Err("активные сетевые адаптеры не найдены".into());
     }
-    backup_dns(tools, &adapters)?;
+    // Слушает ли резолвер IPv6: ::1 прописываем только тогда. Старый heartbeat
+    // без поля считается «слушает» — прежнее поведение сохраняется.
+    let v6 = resolver_v6(tools);
+    // Бэкап снимаем со ВСЕХ адаптеров, включая отключённые: если такой адаптер
+    // поднимется, пока защита работает, его исходные серверы уже будут известны
+    backup_dns(tools, &list_adapters(false), v6)?;
     let mut changed = 0;
     // что ответил netsh: итог решает перечитывание, но объяснить сбой может
     // только его ответ — «DNS остался прежним» об этом ничего не говорит
     let mut notes: Vec<String> = Vec::new();
-    for a in foreign(&adapters) {
+    for a in foreign(&adapters, v6) {
+        if !usable_name(&a.name) {
+            log_add("adsdns", "имя адаптера с управляющими символами не передаю в netsh");
+            continue;
+        }
         // отказ одного семейства или адаптера не прерывает: остальные могут переключиться
-        for (family, args) in [("IPv4", set_static_args(&a.name, "127.0.0.1", false)), ("IPv6", set_static_args(&a.name, "::1", true))] {
-            if let Err(e) = run_netsh(&args) {
-                log_add("adsdns", &format!("netsh {} {}: {}", a.name, family, e));
-                notes.push(format!("{} {}: {}", a.name, family, e));
+        let mut switched = false;
+        // IPv6 переключаем только если резолвер слушает [::1]:53, иначе
+        // AAAA-запросы уходили бы в мёртвый адрес
+        let mut families = vec![("IPv4", set_static_args(&a.name, "127.0.0.1", false))];
+        if v6 {
+            families.push(("IPv6", set_static_args(&a.name, "::1", true)));
+        }
+        for (family, args) in families {
+            match run_netsh(&args) {
+                Ok(()) => switched = true,
+                Err(e) => {
+                    log_add("adsdns", &format!("netsh {} {}: {}", a.name, family, e));
+                    notes.push(format!("{} {}: {}", a.name, family, e));
+                }
             }
         }
-        changed += 1;
+        // считаем успехи, а не попытки: иначе «переключён (1)» и при полном отказе netsh
+        if switched {
+            changed += 1;
+        }
     }
     // настройки перечитываются: netsh мог отказаться (нет прав) или не успеть
-    let mut left = foreign_dns();
+    let mut left = foreign_dns_with(v6);
     for _ in 0..8 {
         if left.is_none() {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
-        left = foreign_dns();
+        left = foreign_dns_with(v6);
     }
     if let Some(left) = left {
         let text = if notes.is_empty() { left } else { format!("{} (netsh: {})", left, notes.join("; ")) };
@@ -443,19 +778,27 @@ fn set_adapter_dns(tools: &Path) -> Result<(), String> {
 // команды восстановления одного адаптера: автоматически полученный DNS
 // возвращается на автоматический (адрес из DHCP мог устареть — смена сети,
 // телефона), заданный вручную — вписывается обратно
-fn restore_commands(name: &str, entry: Option<&AdapterDns>) -> Vec<Vec<String>> {
-    let Some(entry) = entry else {
-        // адаптера не было в бэкапе = мы его DNS не меняли — на всякий случай возвращаем DHCP
-        return vec![dhcp_args(name, false), dhcp_args(name, true)];
-    };
+fn restore_commands(name: &str, current: &[String], entry: Option<&AdapterDns>) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    for (v6, automatic) in [(false, entry.dhcp), (true, entry.dhcp6)] {
-        let servers: Vec<&String> = entry.dns.iter().filter(|d| d.contains(':') == v6).collect();
+    for v6 in [false, true] {
+        // трогаем только семейство, которое действительно смотрит на нас:
+        // netsh мог переключить лишь IPv4, а второе семейство — чужое
+        if !ours_family(current, v6) {
+            continue;
+        }
+        let Some(entry) = entry else {
+            // адаптера не было в бэкапе: исходные серверы неизвестны, остаётся DHCP
+            out.push(dhcp_args(name, v6));
+            continue;
+        };
+        let automatic = if v6 { entry.dhcp6 } else { entry.dhcp };
+        // Только настоящие IP: строки бэкапа идут в аргумент address= netsh
+        let servers: Vec<&String> = entry.dns.iter().filter(|d| d.contains(':') == v6 && usable_ip(d.as_str())).collect();
         match servers.first() {
             Some(ip) if !automatic => {
-                out.push(set_static_args(name, ip, v6));
-                for d in &servers[1..] {
-                    out.push(add_dns_args(name, d, v6));
+                out.push(set_static_args(name, ip.as_str(), v6));
+                for (i, d) in servers[1..].iter().enumerate() {
+                    out.push(add_dns_args(name, d.as_str(), v6, i + 2));
                 }
             }
             _ => out.push(dhcp_args(name, v6)),
@@ -469,13 +812,28 @@ fn restore_commands(name: &str, entry: Option<&AdapterDns>) -> Vec<Vec<String>> 
 // Смотрим и отключённые адаптеры: наш DNS мог остаться на выдернутом модеме
 pub fn restore_dns(tools: &Path) {
     let backup_path = paths::adsdns_backup_file(tools);
-    let backup: Vec<AdapterDns> = std::fs::read(&backup_path)
-        .ok()
-        .and_then(|d| serde_json::from_slice(&d).ok())
-        .unwrap_or_default();
+    // Нечитаемый или потерянный бэкап — не повод ставить адаптерам DHCP:
+    // статические серверы пользователя (корпоративные, VPN, роутер) были бы
+    // затёрты. Оставляем DNS как есть и сохраняем бэкап для ручного разбора.
+    let backup = match load_backup(&backup_path) {
+        Ok(BackupLoad::Entries(entries)) => entries,
+        Ok(BackupLoad::Missing) => Vec::new(),
+        Ok(BackupLoad::Lost(why)) => {
+            log_add("adsdns", &format!("{}: DNS адаптеров не восстанавливаю, чтобы не затереть их настройки", why));
+            return;
+        }
+        Err(error) => {
+            log_add("adsdns", &format!("{}: DNS адаптеров не восстанавливаю", error));
+            return;
+        }
+    };
     let mut restored = 0;
-    for a in list_adapters(false).into_iter().filter(|a| ours(&a.dns)) {
-        for args in restore_commands(&a.name, backup.iter().find(|b| b.name == a.name)) {
+    for a in list_adapters(false).into_iter().filter(|a| ours(&a.dns) && usable_name(&a.name)) {
+        let entry = backup.iter().find(|b| same_adapter(b, &a));
+        if entry.is_none() {
+            log_add("adsdns", &format!("адаптера «{}» нет в бэкапе DNS: исходные серверы неизвестны, возвращаю DHCP", a.name));
+        }
+        for args in restore_commands(&a.name, &a.dns, entry) {
             if let Err(e) = run_netsh(&args) {
                 log_add("adsdns", &format!("исходный DNS адаптера «{}» не возвращён: {}", a.name, e));
             }
@@ -488,6 +846,7 @@ pub fn restore_dns(tools: &Path) {
     let left: Vec<String> = list_adapters(false).into_iter().filter(|a| ours(&a.dns)).map(|a| a.name).collect();
     if left.is_empty() {
         let _ = std::fs::remove_file(&backup_path);
+        let _ = std::fs::remove_file(backup_prev_path(&backup_path));
     } else {
         // бэкап остаётся: исходные серверы ещё пригодятся, чтобы вернуть их при следующей попытке
         log_add("adsdns", &format!("⚠️ DNS адаптеров не восстановлен: {}", left.join(", ")));
@@ -496,6 +855,56 @@ pub fn restore_dns(tools: &Path) {
 }
 
 // ---------- включение/выключение ----------
+
+// Межпроцессный замок старта/остановки: два окна приложения (или окно и
+// страж) не должны одновременно убивать и поднимать один резолвер. Устаревший
+// замок умершего процесса снимается по pid.
+struct StartLock {
+    path: std::path::PathBuf,
+}
+
+impl StartLock {
+    fn acquire(tools: &Path) -> Result<StartLock, String> {
+        let path = paths::adsdns_state_file(tools).with_file_name("adsdns.lock");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = write!(file, "{} {}", std::process::id(), now_unix());
+                    return Ok(StartLock { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let owner = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| text.split_whitespace().next().and_then(|pid| pid.parse::<u32>().ok()));
+                    let stale = owner.map(|pid| !crate::tools::pid_image_is_self(pid)).unwrap_or(true);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("другой экземпляр уже меняет DNS-защиту".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => return Err(format!("замок DNS-защиты не создан: {}", error)),
+            }
+        }
+    }
+}
+
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+// Живой резолвер: свежий heartbeat И существующий процесс с нашим образом.
+// Один heartbeat недостаточен: умерший 5 с назад процесс ещё «свеж» по TTL.
+fn resolver_state_alive(tools: &Path) -> Option<DnsState> {
+    read_state(tools).filter(|s| now_unix().saturating_sub(s.at) <= STATE_TTL_SECS && crate::tools::pid_image_is_self(s.pid))
+}
 
 pub fn adsdns_start(tools: &Path) -> String {
     // маркер действия: пока резолвер поднимается и DNS переключается, вкладка
@@ -508,14 +917,26 @@ pub fn adsdns_start(tools: &Path) -> String {
 }
 
 fn start_resolver(tools: &Path) -> String {
-    if adsdns_running(tools) {
+    // второй старт ждёт первый: иначе он мог бы удалить состояние живого резолвера
+    let _lock = match StartLock::acquire(tools) {
+        Ok(lock) => lock,
+        Err(e) => return format!("⚠️ {}", e),
+    };
+    if resolver_state_alive(tools).is_some() {
         // уже работает (пережил закрытие окна) — вернуть DNS адаптеров, если слетели
         if let Err(e) = set_adapter_dns(tools) {
             return format!("⚠️ DNS-защита работает, но DNS не переключён: {}", e);
         }
         return "✅ DNS-защита уже работает".into();
     }
+    // heartbeat устарел или пропал, но процесс мог остаться живым (сон,
+    // зависание, сбой записи heartbeat): он держит порт 53, и новый резолвер
+    // на нём не поднимется. Убиваем только свой образ (не переиспользованный PID).
+    kill_state_process(tools);
+    // heartbeat мог остаться от умершего процесса
     let _ = std::fs::remove_file(paths::adsdns_state_file(tools));
+    // причина прошлого падения не должна выдаваться за причину нового
+    let _ = std::fs::remove_file(paths::adsdns_last_error_file(tools));
     let Ok(exe) = std::env::current_exe() else {
         return "❌ Не нашёл путь исполняемого файла".into();
     };
@@ -542,6 +963,9 @@ fn start_resolver(tools: &Path) -> String {
         std::thread::sleep(Duration::from_millis(250));
     }
     if !alive {
+        // Ребёнок мог открыть порт, но не успеть написать heartbeat: не
+        // оставляем его держать порт 53
+        kill_blocker_quiet(pid);
         let _ = std::fs::remove_file(paths::adsdns_state_file(tools));
         let why = startup_error(tools).map(|e| format!(" — {}", e)).unwrap_or_default();
         return format!("❌ DNS-резолвер не запустился{}. Смотри панель «Логи» (компонент adsdns)", why);
@@ -598,9 +1022,30 @@ pub fn adsdns_stop(tools: &Path) -> String {
     message
 }
 
+// Убить живой процесс резолвера, о котором помнит state-файл. Нужен, когда
+// heartbeat устарел (сон/зависание), но процесс жив и держит порт 53.
+// kill_blocker_quiet сам проверяет, что PID всё ещё наш образ.
+fn kill_state_process(tools: &Path) {
+    if let Some(state) = read_state(tools) {
+        // current_exe того же приложения: свой PID не убиваем никогда
+        if state.pid != std::process::id() && crate::tools::pid_image_is_self(state.pid) {
+            log_add("adsdns", &format!("резолвер PID {} жив при устаревшем heartbeat — останавливаю", state.pid));
+            kill_blocker_quiet(state.pid);
+        }
+    }
+}
+
 fn stop_resolver(tools: &Path) -> String {
+    // тот же замок, что у старта: не убиваем резолвер, который сейчас поднимают
+    let _lock = match StartLock::acquire(tools) {
+        Ok(lock) => lock,
+        Err(e) => return format!("⚠️ {}", e),
+    };
     if !adsdns_running(tools) {
-        // хвост прошлого падения: backup есть, DNS могли остаться нашими
+        // хвост прошлого падения: backup есть, DNS могли остаться нашими.
+        // Процесс мог быть жив при устаревшем heartbeat — сначала останавливаем
+        // его (он держит порт 53), потом возвращаем DNS
+        kill_state_process(tools);
         restore_dns(tools);
         let _ = std::fs::remove_file(paths::adsdns_state_file(tools));
         return "DNS-защита и так не запущена".into();
@@ -622,9 +1067,16 @@ fn stop_resolver(tools: &Path) -> String {
 // резолвер отправляет ВСЕ домены в пустоту (google из кэша работает,
 // всё остальное — «хост неизвестен»). Такое правило по определению
 // битое — чистим на старте приложения.
-pub fn cleanup_orphan_nrpt() {
-    let ps = "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Namespace -eq '.' -and (-not $_.DnsServers -or $_.DnsServers.Count -eq 0) } | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }";
-    if let Ok(out) = crate::tools::run_hidden("powershell", &["-NoProfile", "-Command", ps]) {
+fn cleanup_orphan_nrpt() {
+    // Только наши «сиротские» правила: '.' без серверов И с маркером Sentor/CSQTT
+    // в DisplayName/Comment. Чужие правила администратора или другой программы
+    // (например, намеренное исключение для '.') не удаляем.
+    let ps = format!(
+        "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {{ $_.Namespace -eq '.' -and (-not $_.DnsServers -or $_.DnsServers.Count -eq 0) -and ($_.DisplayName -eq '{d}' -or $_.Comment -eq '{c}') }} | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force -ErrorAction SilentlyContinue }}",
+        d = crate::cqstt_session::NRPT_DISPLAY,
+        c = crate::cqstt_session::NRPT_COMMENT
+    );
+    if let Ok(out) = crate::tools::run_hidden("powershell", &["-NoProfile", "-Command", ps.as_str()]) {
         let t = out.trim();
         if !t.is_empty() {
             log_add("adsdns", &format!("NRPT-чистка: {}", t));
@@ -632,20 +1084,26 @@ pub fn cleanup_orphan_nrpt() {
     }
 }
 
+// Вызывается из setup в фоне (main.rs): PowerShell, netsh и проба DNS занимают
+// секунды и не должны замораживать показ окна.
 pub fn ensure_on_startup(tools: &Path) {
-    cleanup_orphan_nrpt();
     let on = crate::store::load_vpn_settings(tools)
         .normalize()
         .ads_block
         .unwrap_or(false);
     if on {
-        if adsdns_running(tools) && control_endpoint(tools).is_none() {
+        // Чистка NRPT нужна только при включённой защите: при OFF это лишний
+        // запуск PowerShell на каждый старт
+        cleanup_orphan_nrpt();
+        // Живость проверяется по процессу, а не только по свежести heartbeat:
+        // умерший 5 с назад резолвер иначе считался бы работающим
+        if resolver_state_alive(tools).is_some() && control_endpoint(tools).is_none() {
             // пережил закрытие окна резолвер прошлой версии — без канала
             // управления вкладке DNS не с чем работать: заменяем на текущий
             log_add("adsdns", "работает резолвер прошлой версии — перезапускаю");
             log_add("adsdns", &adsdns_stop(tools));
         }
-        if adsdns_running(tools) {
+        if resolver_state_alive(tools).is_some() {
             // резолвер пережил закрытие окна — вернуть DNS, если слетели
             if let Err(e) = set_adapter_dns(tools) {
                 log_add("adsdns", &format!("DNS не переключён: {}", e));
@@ -655,9 +1113,18 @@ pub fn ensure_on_startup(tools: &Path) {
         log_add("adsdns", "DNS-защита включена — поднимаю DNS-резолвер");
         let msg = adsdns_start(tools);
         log_add("adsdns", &msg);
-    } else if paths::adsdns_backup_file(tools).exists() {
-        log_add("adsdns", "хвост прошлого падения: тумблер OFF, а DNS наши — восстанавливаю");
-        restore_dns(tools);
+    } else {
+        // Тумблер OFF: хвост прошлого падения (бэкап есть, DNS могли остаться
+        // нашими) и возможный живой процесс с устаревшим heartbeat. Процесс
+        // держит порт 53 и продолжает перехватывать DNS — сначала убиваем его.
+        let had_backup = paths::adsdns_backup_file(tools).exists();
+        if had_backup {
+            log_add("adsdns", "хвост прошлого падения: тумблер OFF, а DNS наши — восстанавливаю");
+        }
+        kill_state_process(tools);
+        if had_backup {
+            restore_dns(tools);
+        }
         let _ = std::fs::remove_file(paths::adsdns_state_file(tools));
     }
 }
@@ -667,7 +1134,75 @@ mod tests {
     use super::*;
 
     fn adapter(name: &str, dns: &[&str], automatic: bool) -> AdapterDns {
-        AdapterDns { name: name.into(), dns: dns.iter().map(|s| s.to_string()).collect(), dhcp: automatic, dhcp6: automatic, tunnel: false }
+        AdapterDns { name: name.into(), guid: String::new(), dns: dns.iter().map(|s| s.to_string()).collect(), dhcp: automatic, dhcp6: automatic, tunnel: false }
+    }
+
+    #[test]
+    fn ipv6_is_canonical_and_our_address_is_recognized_in_any_form() {
+        // list_adapters раньше склеивал восемь групп без сжатия нулей:
+        // «::1» превращался в «0:0:0:0:0:0:0:1» и не сравнивался с литералом
+        assert_eq!(ipv6_text(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), "::1");
+        let full: [u8; 16] = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x53).octets();
+        assert_eq!(ipv6_text(&full), "2001:db8::53");
+        // Сравнение по разобранному адресу: неканоническая и mapped-формы тоже наши
+        for addr in ["127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1"] {
+            assert!(is_ours(addr), "{}", addr);
+        }
+        for theirs in ["127.0.0.2", "2001:db8::1", "fe80::1", "", "junk"] {
+            assert!(!is_ours(theirs), "{}", theirs);
+        }
+        let v6_ours = ["0:0:0:0:0:0:0:1".to_string()];
+        assert!(ours_family(&v6_ours, true) && !ours_family(&v6_ours, false));
+        assert!(fully_ours(&v6_ours, true));
+        // IPv6-записи не трогаем, когда резолвер не слушает IPv6
+        assert!(fully_ours(&["2001:db8::1".to_string()], false));
+        assert!(!fully_ours(&["2001:db8::1".to_string()], true));
+        assert!(fully_ours(&["127.0.0.1".to_string(), "::1".to_string()], true));
+        assert!(!fully_ours(&["127.0.0.2".to_string()], true));
+    }
+
+    #[test]
+    fn backup_servers_reads_both_backup_formats() {
+        let dir = std::env::temp_dir().join(format!("sentor-adsdns-servers-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = paths::adsdns_backup_file(&dir);
+        // Текущий формат (версия + контрольная сумма), который пишет write_backup
+        write_backup(&path, &[adapter("Ethernet", &["192.0.2.53"], false)]).unwrap();
+        assert_eq!(backup_servers(&dir), ["192.0.2.53"]);
+        // Старый формат — голый массив записей
+        std::fs::write(&path, br#"[{"name":"Ethernet","dns":["198.51.100.1"]}]"#).unwrap();
+        assert_eq!(backup_servers(&dir), ["198.51.100.1"]);
+        // Битый файл не паникует: цепочка просто останется без резерва
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(backup_servers(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_backup_is_not_mistaken_for_no_backup() {
+        let dir = std::env::temp_dir().join(format!("sentor-adsdns-lost-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = paths::adsdns_backup_file(&dir);
+        std::fs::write(&path, b"{broken").unwrap();
+        match load_backup(&path).unwrap() {
+            BackupLoad::Lost(_) => {}
+            _ => panic!("повреждённый бэкап без прошлой копии должен быть Lost, а не «серверов нет»"),
+        }
+        assert!(!path.exists(), "повреждённый файл отложен, а не оставлен на месте");
+        // А отсутствие файла вовсе — это Missing, восстановление в DHCP законно
+        assert!(matches!(load_backup(&path).unwrap(), BackupLoad::Missing));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adapters_are_matched_by_guid_when_both_sides_have_one() {
+        let renamed = AdapterDns { guid: "{AAA}".into(), ..adapter("Ethernet 2", &["192.0.2.1"], false) };
+        let same = AdapterDns { guid: "{aaa}".into(), ..adapter("Ethernet 3", &["192.0.2.1"], false) };
+        let other = AdapterDns { guid: "{BBB}".into(), ..adapter("Ethernet 2", &["192.0.2.1"], false) };
+        assert!(same_adapter(&renamed, &same), "GUID важнее переименования");
+        assert!(!same_adapter(&renamed, &other), "одинаковое имя при разных GUID — разные адаптеры");
+        // Старый бэкап без GUID сравнивается по имени
+        assert!(same_adapter(&adapter("Ethernet 2", &[], false), &renamed));
     }
 
     #[test]
@@ -679,10 +1214,10 @@ mod tests {
         assert!(!is_tunnel(6, "Realtek PCIe GBE Family Controller") && !is_tunnel(71, "Intel(R) Wi-Fi 6 AX201 160MHz"));
         // туннель не переключается, не попадает в бэкап и не считается пропуском мимо резолвера
         let tunnel = AdapterDns { tunnel: true, ..adapter("csqtt", &["10.70.0.1"], false) };
-        assert!(foreign(&[tunnel.clone()]).is_empty());
+        assert!(foreign(&[tunnel.clone()], true).is_empty());
         let dir = std::env::temp_dir().join(format!("sentor-adsdns-tunnel-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        backup_dns(&dir, &[tunnel]).unwrap();
+        backup_dns(&dir, &[tunnel], true).unwrap();
         assert!(!paths::adsdns_backup_file(&dir).exists(), "туннель в бэкап не попадает");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -696,7 +1231,8 @@ mod tests {
         assert_eq!(adapter_arg("Ethernet 2"), "name=Ethernet 2");
         assert_eq!(set_static_args("Ethernet 3", "127.0.0.1", false), ["interface", "ipv4", "set", "dns", "name=Ethernet 3", "source=static", "address=127.0.0.1", "register=primary", "validate=no"]);
         assert_eq!(set_static_args("Ethernet 3", "::1", true), ["interface", "ipv6", "set", "dns", "name=Ethernet 3", "source=static", "address=::1", "register=primary", "validate=no"]);
-        assert_eq!(add_dns_args("Wi-Fi", "8.8.4.4", false), ["interface", "ipv4", "add", "dns", "name=Wi-Fi", "address=8.8.4.4", "index=2", "validate=no"]);
+        assert_eq!(add_dns_args("Wi-Fi", "8.8.4.4", false, 2), ["interface", "ipv4", "add", "dns", "name=Wi-Fi", "address=8.8.4.4", "index=2", "validate=no"]);
+        assert_eq!(add_dns_args("Wi-Fi", "8.8.8.8", false, 3), ["interface", "ipv4", "add", "dns", "name=Wi-Fi", "address=8.8.8.8", "index=3", "validate=no"]);
         assert_eq!(dhcp_args("Wi-Fi", true), ["interface", "ipv6", "set", "dns", "name=Wi-Fi", "source=dhcp"]);
     }
 
@@ -716,7 +1252,7 @@ mod tests {
         // реальный netsh: несуществующий адаптер — отказ с текстом, ничего не меняет
         let error = run_netsh(&set_static_args("No-such-adapter-777", "1.1.1.1", false)).unwrap_err();
         assert!(!error.is_empty() && !error.contains('\u{fffd}'), "{}", error);
-        let error = run_netsh(&add_dns_args("No-such-adapter-777", "1.1.1.1", false)).unwrap_err();
+        let error = run_netsh(&add_dns_args("No-such-adapter-777", "1.1.1.1", false, 2)).unwrap_err();
         assert!(!error.is_empty() && !error.contains('\u{fffd}'), "{}", error);
     }
 
@@ -734,24 +1270,36 @@ mod tests {
 
     #[test]
     fn restore_returns_automatic_dns_to_automatic_and_manual_to_manual() {
+        let both = ["127.0.0.1".to_string(), "::1".to_string()];
         let manual = adapter("Ethernet 3", &["192.168.42.129", "8.8.8.8", "fe80::1", "fe80::2"], false);
         assert_eq!(
-            restore_commands("Ethernet 3", Some(&manual)),
+            restore_commands("Ethernet 3", &both, Some(&manual)),
             vec![
                 set_static_args("Ethernet 3", "192.168.42.129", false),
-                add_dns_args("Ethernet 3", "8.8.8.8", false),
+                add_dns_args("Ethernet 3", "8.8.8.8", false, 2),
                 set_static_args("Ethernet 3", "fe80::1", true),
-                add_dns_args("Ethernet 3", "fe80::2", true),
+                add_dns_args("Ethernet 3", "fe80::2", true, 2),
             ]
         );
         // USB-модем: DNS от DHCP — обратно на автоматический, а не на адрес телефона
         let automatic = adapter("Ethernet 3", &["192.168.42.129"], true);
-        assert_eq!(restore_commands("Ethernet 3", Some(&automatic)), vec![dhcp_args("Ethernet 3", false), dhcp_args("Ethernet 3", true)]);
+        assert_eq!(restore_commands("Ethernet 3", &both, Some(&automatic)), vec![dhcp_args("Ethernet 3", false), dhcp_args("Ethernet 3", true)]);
         // бэкап прежней версии — без признака DHCP: статикой, как раньше
         let old: AdapterDns = serde_json::from_str(r#"{"name":"Ethernet 3","dns":["192.168.42.129"]}"#).unwrap();
-        assert_eq!(restore_commands("Ethernet 3", Some(&old)), vec![set_static_args("Ethernet 3", "192.168.42.129", false), dhcp_args("Ethernet 3", true)]);
+        assert_eq!(restore_commands("Ethernet 3", &both, Some(&old)), vec![set_static_args("Ethernet 3", "192.168.42.129", false), dhcp_args("Ethernet 3", true)]);
         // адаптера не было в бэкапе — на всякий случай DHCP
-        assert_eq!(restore_commands("Ethernet 3", None), vec![dhcp_args("Ethernet 3", false), dhcp_args("Ethernet 3", true)]);
+        assert_eq!(restore_commands("Ethernet 3", &both, None), vec![dhcp_args("Ethernet 3", false), dhcp_args("Ethernet 3", true)]);
+        // netsh переключил только IPv4: IPv6 не трогаем, у него чужой рабочий DNS
+        assert_eq!(
+            restore_commands("Ethernet 3", &["127.0.0.1".to_string()], Some(&manual)),
+            vec![set_static_args("Ethernet 3", "192.168.42.129", false), add_dns_args("Ethernet 3", "8.8.8.8", false, 2)]
+        );
+        // Невалидная строка бэкапа не попадает в аргументы netsh
+        let poisoned = adapter("Ethernet 3", &["192.168.42.129", "1.1.1.1 & calc.exe"], false);
+        assert_eq!(
+            restore_commands("Ethernet 3", &both, Some(&poisoned)),
+            vec![set_static_args("Ethernet 3", "192.168.42.129", false), dhcp_args("Ethernet 3", true)]
+        );
     }
 
     #[test]
@@ -760,9 +1308,17 @@ mod tests {
         let theirs = adapter("Wi-Fi", &["192.168.1.1"], true);
         let nameless = adapter("vEthernet (WSL)", &[], false);
         let all = vec![switched, theirs.clone(), nameless.clone()];
-        assert_eq!(foreign(&all).iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Wi-Fi"]);
+        assert_eq!(foreign(&all, true).iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Wi-Fi"]);
         assert_eq!(describe(&theirs), "«Wi-Fi» — 192.168.1.1");
-        assert_eq!(describe(&adapter("Ethernet 3", &["127.0.0.1", "192.168.42.129"], true)), "«Ethernet 3» — 127.0.0.1, 192.168.42.129");
+        let mixed = adapter("Ethernet 3", &["127.0.0.1", "192.168.42.129"], true);
+        assert_eq!(describe(&mixed), "«Ethernet 3» — 127.0.0.1, 192.168.42.129");
+        // Одна наша запись уже делает адаптер нашим для ВОССТАНОВЛЕНИЯ (netsh
+        // мог переключить только IPv4), но для переключения он ещё не полный
+        assert!(ours(&mixed.dns));
+        assert_eq!(foreign(&[mixed], true).len(), 1);
+        // Резолвер не слушает IPv6: чужие IPv6-записи не считаются пропуском мимо нас
+        let v6_theirs = adapter("Ethernet 3", &["127.0.0.1", "2001:db8::1"], true);
+        assert!(foreign(&[v6_theirs], false).is_empty());
         assert!(!ours(&nameless.dns), "адаптер без DNS — не наш");
     }
 
@@ -770,20 +1326,82 @@ mod tests {
     fn backup_keeps_the_first_servers_and_adds_new_adapters() {
         let dir = std::env::temp_dir().join(format!("sentor-adsdns-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let saved = || -> Vec<AdapterDns> { serde_json::from_slice(&std::fs::read(paths::adsdns_backup_file(&dir)).unwrap()).unwrap() };
+        let saved = || -> Vec<AdapterDns> { parse_backup(&std::fs::read(paths::adsdns_backup_file(&dir)).unwrap()).unwrap() };
         backup_dns(
             &dir,
-            &[adapter("Ethernet 3", &["192.168.42.129"], true), adapter("vEthernet (WSL)", &[], false), adapter("Old", &["127.0.0.1", "::1"], true)],
+            &[adapter("Ethernet 3", &["192.168.42.129"], true), adapter("vEthernet (WSL)", &[], false), adapter("Old", &["127.0.0.1", "0:0:0:0:0:0:0:1"], true)],
+            true,
         )
         .unwrap();
         assert_eq!(saved(), vec![adapter("Ethernet 3", &["192.168.42.129"], true)], "адаптеры без DNS и с нашим DNS в бэкап не попадают");
         // второй заход: исходные серверы не перезаписываются, новый адаптер дописывается
-        backup_dns(&dir, &[adapter("Ethernet 3", &["127.0.0.1", "::1"], true), adapter("Wi-Fi", &["8.8.8.8"], false)]).unwrap();
+        backup_dns(&dir, &[adapter("Ethernet 3", &["127.0.0.1", "::1"], true), adapter("Wi-Fi", &["8.8.8.8"], false)], true).unwrap();
         let saved = saved();
         assert_eq!(saved.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Ethernet 3", "Wi-Fi"]);
         assert_eq!(saved[0].dns, ["192.168.42.129"]);
         assert_eq!(saved[1].dns, ["8.8.8.8"]);
         assert!(!saved[1].dhcp, "вручную заданный DNS записан как статический");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_backup_is_moved_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("sentor-adsdns-corrupt-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = paths::adsdns_backup_file(&dir);
+        std::fs::write(&path, b"{broken").unwrap();
+        backup_dns(&dir, &[adapter("Wi-Fi", &["8.8.8.8"], false)], true).unwrap();
+        let corrupt: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("ads_dns_backup.json.corrupt-"))
+            .collect();
+        assert_eq!(corrupt.len(), 1, "повреждённый бэкап отложен, а не перезаписан");
+        assert_eq!(std::fs::read(&corrupt[0]).unwrap(), b"{broken");
+        let saved: Vec<AdapterDns> = parse_backup(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, vec![adapter("Wi-Fi", &["8.8.8.8"], false)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_backup_is_restored_from_the_previous_copy() {
+        let dir = std::env::temp_dir().join(format!("sentor-adsdns-prev-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = paths::adsdns_backup_file(&dir);
+        backup_dns(&dir, &[adapter("Ethernet 3", &["192.168.42.129"], false)], true).unwrap();
+        // Вторая запись: текущий валидный файл уходит в прошлую копию
+        backup_dns(&dir, &[adapter("Wi-Fi", &["8.8.8.8"], false)], true).unwrap();
+        std::fs::write(&path, b"{broken").unwrap();
+        let entries = match load_backup(&path).unwrap() {
+            BackupLoad::Entries(entries) => entries,
+            _ => panic!("ожидались записи из прошлой копии"),
+        };
+        assert!(entries.iter().any(|a| a.name == "Ethernet 3"), "исходные серверы восстановлены из прошлой копии: {:?}", entries);
+        assert!(parse_backup(&std::fs::read(&path).unwrap()).is_ok(), "основной файл снова валиден");
+        assert!(std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-")), "повреждённый файл сохранён");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_accepts_only_a_real_answer_to_our_question() {
+        let query = crate::dnsupstream::build_query(crate::dnsengine::SELF_TEST_ID, crate::dnsengine::SELF_TEST_NAME, 1);
+        // эхо вопроса без ответа, SERVFAIL и чужой id не доказывают живого резолвера
+        let mut empty = query.clone();
+        empty[2] = 0x81; // QR=1, RD=1
+        empty[3] = 0x80; // RA=1, rcode 0
+        assert!(!probe_response_ok(&empty, &query));
+        let mut servfail = empty.clone();
+        servfail[3] = 0x82;
+        assert!(!probe_response_ok(&servfail, &query));
+        let mut wrong_id = empty.clone();
+        wrong_id[0] ^= 0xff;
+        assert!(!probe_response_ok(&wrong_id, &query));
+        // настоящий ответ с A-записью
+        let mut good = empty;
+        good[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+        good.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        assert!(probe_response_ok(&good, &query));
     }
 }
